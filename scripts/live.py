@@ -1,0 +1,207 @@
+"""live.py — long-running answering loop (OCR stays resident).
+
+Why: a one-shot `answer.py now` pays Python start-up (~5-8s) + OCR model load
+(~3-5s) + adb connect (~2s) on *every* question. Driving a 100-question set
+that way wastes ~10s per item. This process pays it once and then only the
+capture + OCR cost per question.
+
+Protocol — the caller appends to ctl.txt and reads state.json:
+  _run/ctl.txt     one answer per line: "A" | "ABC" | "正确" | "错误" | "quit"
+  _run/state.json  latest question snapshot, rewritten after each answer
+  _run/.cursor     how many ctl.txt lines were already consumed
+  _run/live.log    human-readable trace
+
+Nothing here is app-specific: it reuses device.* and detect.* unchanged.
+"""
+import json
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from device import (find_mumu_root, discover_serial, connect, screenshot,  # noqa: E402
+                    click_button, read_progress)
+import device as dev  # noqa: E402
+import detect  # noqa: E402
+
+RUN = Path(tempfile.gettempdir()) / 'shuikekuaida_live'
+CTL = RUN / 'ctl.txt'
+STATE = RUN / 'state.json'
+CURSOR = RUN / '.cursor'
+LOG = RUN / 'live.log'
+
+
+def _log(msg: str) -> None:
+    line = f'{time.strftime("%H:%M:%S")} {msg}'
+    print(line, flush=True)
+    try:
+        with LOG.open('a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except OSError:
+        pass
+
+
+def snapshot(d) -> dict:
+    """One capture + one OCR -> everything the caller needs to decide."""
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    return {
+        'progress': read_progress(d),
+        'capture': dev.LAST_CAPTURE_MODE,
+        'type': detect.detect_type(img, blocks),
+        'screen_text': [b['text'] for b in blocks],
+        'options': detect.locate_options(img, expected_count=6, blocks=blocks),
+        'is_quiz_page': detect.is_quiz_page(img, blocks),
+        'ts': time.time(),
+    }
+
+
+def resolve(answer: str, qtype: str) -> dict:
+    """Turn a raw answer string into letters (choice) or a judge verdict."""
+    a = answer.strip()
+    if qtype == 'judge':
+        up = a.upper()
+        if a in ('正确', '对', '√') or up in ('T', 'TRUE', 'A'):
+            return {'kind': 'judge', 'correct': True}
+        if a in ('错误', '错', '×') or up in ('F', 'FALSE', 'B'):
+            return {'kind': 'judge', 'correct': False}
+        return {'error': f'unrecognized judge answer: {answer}'}
+    letters = [c for c in a.upper() if c.isalpha() and c.isascii()]
+    if not letters:
+        return {'error': f'no option letter in: {answer}'}
+    return {'kind': qtype, 'letters': letters}
+
+
+def parse_ctl(line: str):
+    """Parse one ctl line.
+
+    '11:A' -> (11, 'A')   question-numbered, will be validated
+    'A'    -> (None, 'A') unnumbered, applied to whatever page is showing
+    """
+    m = re.match(r'^\s*(\d+)\s*[:：]\s*(.+)$', line)
+    if m:
+        return int(m.group(1)), m.group(2).strip()
+    return None, line.strip()
+
+
+def apply(d, answer: str) -> dict:
+    """Tap the answer, advance one question."""
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    if not detect.is_quiz_page(img, blocks):
+        return {'error': 'not on a quiz page (paused, waiting for a question screen)'}
+    qtype = detect.detect_type(img, blocks)['type']
+    act = resolve(answer, qtype)
+    if 'error' in act:
+        return act
+
+    tapped = []
+    if act['kind'] == 'judge':
+        loc = detect.locate_judge(img, flip=False, blocks=blocks)
+        x, y = loc['correct'] if act['correct'] else loc['wrong']
+        d.click(x, y)
+        tapped.append({'judge': '正确' if act['correct'] else '错误', 'x': x, 'y': y})
+        time.sleep(0.3)
+    else:
+        cells = detect.locate_options(img, expected_count=6, blocks=blocks)
+        by_letter = {c['letter']: c for c in cells}
+        for L in act['letters']:
+            c = by_letter.get(L)
+            if not c:
+                return {'error': f'option {L} not found', 'had': list(by_letter)}
+            d.click(c['circle_x'], c['y'])
+            time.sleep(0.25)
+            tapped.append({'letter': L, 'text': c['text']})
+
+    time.sleep(0.3)
+    nxt = click_button(d, ('下一题',))
+    time.sleep(0.5)
+    return {'tapped': tapped, 'next': nxt}
+
+
+def main():
+    RUN.mkdir(parents=True, exist_ok=True)
+    for f in (CTL, STATE, CURSOR):
+        f.unlink(missing_ok=True)
+    CTL.write_text('', encoding='utf-8')
+
+    _log('connecting...')
+    root = find_mumu_root()
+    serial = discover_serial(root)
+    d = connect(serial)
+    _log(f'warming OCR on {serial}')
+    detect._ocr(screenshot(d))  # load the model once
+
+    first = snapshot(d)
+    STATE.write_text(json.dumps(first, ensure_ascii=False, indent=2), encoding='utf-8')
+    CURSOR.write_text('0', encoding='utf-8')
+    last_progress = first.get('progress')
+    _log(f'ready. ctl={CTL} state={STATE}')
+
+    while True:
+        try:
+            lines = [ln.strip() for ln in CTL.read_text(encoding='utf-8').splitlines()]
+            done = int((CURSOR.read_text(encoding='utf-8') or '0').strip() or 0)
+            fresh = lines[done:]
+            if not fresh:
+                time.sleep(0.25)
+                continue
+            for ans in fresh:
+                if not ans or ans.startswith('#'):
+                    done += 1
+                    CURSOR.write_text(str(done), encoding='utf-8')
+                    continue
+                if ans.lower() == 'quit':
+                    STATE.write_text(json.dumps({'stopped': True}, ensure_ascii=False),
+                                     encoding='utf-8')
+                    _log('quit')
+                    return
+                expect_q, payload = parse_ctl(ans)
+                t0 = time.time()
+                before = last_progress
+                # Guard against stale answers: after a crash/restart the page may
+                # have moved on, and applying an old answer would silently mark
+                # the wrong option on a different question.
+                if expect_q is not None and before and expect_q != before[0]:
+                    snap = snapshot(d)
+                    snap['last'] = {'answer': ans, 'skipped': True,
+                                    'reason': f'stale answer for Q{expect_q}, '
+                                              f'page is Q{before[0]}'}
+                    STATE.write_text(json.dumps(snap, ensure_ascii=False, indent=2),
+                                     encoding='utf-8')
+                    done += 1
+                    CURSOR.write_text(str(done), encoding='utf-8')
+                    _log(f'SKIP stale Q{expect_q} (page Q{before[0]})')
+                    continue
+                res = apply(d, payload)
+                snap = snapshot(d)
+                elapsed = round(time.time() - t0, 1)
+                snap['last'] = {'answer': payload, 'elapsed_s': elapsed, **res}
+                # If the counter did not move, the tap probably missed — surface
+                # it instead of silently walking through the rest of the set.
+                after = snap.get('progress')
+                if before and after and after[0] <= before[0]:
+                    snap['warn'] = f'progress did not advance: {before} -> {after}'
+                last_progress = after
+                STATE.write_text(json.dumps(snap, ensure_ascii=False, indent=2),
+                                 encoding='utf-8')
+                done += 1
+                CURSOR.write_text(str(done), encoding='utf-8')
+                warn = f" WARN {snap['warn']}" if 'warn' in snap else ''
+                _log(f'{payload} -> {after} ({elapsed}s){warn}')
+        except KeyboardInterrupt:
+            _log('interrupted')
+            return
+        except Exception as exc:  # keep the loop alive; report into state
+            STATE.write_text(json.dumps({'error': str(exc)}, ensure_ascii=False),
+                             encoding='utf-8')
+            _log(f'error: {exc}')
+            time.sleep(0.5)
+
+
+if __name__ == '__main__':
+    main()

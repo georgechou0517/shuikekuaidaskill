@@ -1,0 +1,260 @@
+"""detect.py — question-type detection + option/cell localization.
+
+Three question families:
+  single  — A1/A2/A3/A4, B1/B2: pick one letter
+  multi   — X type: pick several letters
+  judge   — true/false: circled tick/cross icons, A(√)B(×), or 正确/错误 text
+"""
+import sys
+import re
+from pathlib import Path
+import numpy as np
+import cv2
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+_OCR_ENGINE = None
+
+
+def _ocr(img: Image.Image) -> list:
+    """OCR a screenshot once. Engine is cached so repeated calls don't reload the model."""
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _OCR_ENGINE = RapidOCR()
+    arr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+    result, _ = _OCR_ENGINE(arr)
+    out = []
+    if not result:
+        return out
+    for bbox, text, conf in result:
+        xs = [float(p[0]) for p in bbox]
+        ys = [float(p[1]) for p in bbox]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        out.append({
+            'text': str(text).strip(),
+            'confidence': float(conf),
+            'center_x': (x0 + x1) / 2, 'center_y': (y0 + y1) / 2,
+            'x0': x0, 'x1': x1, 'y0': y0, 'y1': y1,
+            'width': x1 - x0, 'height': y1 - y0,
+        })
+    return out
+
+
+def detect_type(img: Image.Image, blocks: list = None) -> dict:
+    """Detect question type from OCR type tag + tick/cross icon check.
+
+    Returns {'type': 'single'|'multi'|'judge', 'evidence': str}.
+    """
+    if blocks is None:
+        blocks = _ocr(img)
+    texts = ' '.join(b['text'] for b in blocks)
+    if '判断题' in texts:
+        return {'type': 'judge', 'evidence': '判断题标记'}
+    # A judge screen shows 正确/错误 as short button labels; a choice stem may
+    # merely mention these words, so require a short exact-match label.
+    labels = [b['text'] for b in blocks if len(b['text']) <= 4]
+    if any(t in ('正确', '错误', '对', '错') for t in labels):
+        return {'type': 'judge', 'evidence': '正确/错误按钮标签'}
+    if 'X型' in texts or '多选' in texts or '不定项' in texts:
+        return {'type': 'multi', 'evidence': 'X型/多选标记'}
+    if re.search(r'[AB]\s*\d?\s*型题', texts):
+        return {'type': 'single', 'evidence': 'A/B型题标记'}
+    if detect_judge_icons(img)['detected']:
+        return {'type': 'judge', 'evidence': '勾叉图标'}
+    return {'type': 'single', 'evidence': '默认单选(无明确标记)'}
+
+
+def detect_judge_icons(img: Image.Image) -> dict:
+    """Locate green tick / red cross buttons via color clustering."""
+    arr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR).astype(np.int32)
+    h = arr.shape[0]
+    top = int(h * 0.25)
+    roi = arr[top:int(h * 0.85), :]
+    b, g, r = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+    green = (g > 120) & (g > r + 60) & (g > b + 60)
+    red = (r > 120) & (r > g + 60) & (r > b + 60)
+
+    def center(mask):
+        ys, xs = np.where(mask)
+        if len(xs) < 200:
+            return None
+        return (int(xs.mean()), int(ys.mean()) + top)
+
+    gx, rx = center(green), center(red)
+    return {'detected': gx is not None and rx is not None,
+            'correct': gx, 'wrong': rx,
+            'green_px': int(green.sum()), 'red_px': int(red.sum())}
+
+
+def is_quiz_page(img: Image.Image, blocks: list = None) -> bool:
+    """True only on a question screen.
+
+    A quiz page always shows answer controls (交卷/下一题/上一题) or a
+    progress counter like 3/20. Without them, whatever looks like 'options'
+    is really a table of contents / article list, and tapping would be wrong.
+    """
+    if blocks is None:
+        blocks = _ocr(img)
+    texts = [b['text'] for b in blocks]
+    if any(k in t for t in texts for k in ('交卷', '下一题', '上一题', '提交')):
+        return True
+    return any(re.search(r'^\d+\s*/\s*\d+$', t) for t in texts)
+
+
+def find_button(blocks: list, keywords) -> dict:
+    """Return the OCR block whose text contains any keyword, else None."""
+    for kw in keywords:
+        hit = next((b for b in blocks if kw in b['text']), None)
+        if hit:
+            return hit
+    return None
+
+
+def strip_leading_letter(text: str, letter: str) -> str:
+    """Remove an option letter that OCR read into the text ("A广柑" -> "广柑").
+
+    Only call this when the cell's x0 proves the circle letter was captured
+    (see locate_options); calling it blind would damage real options like
+    "A型行为" whose first character is genuinely an option letter.
+    """
+    t = (text or '').strip()
+    if len(t) >= 2 and t[0].upper() == letter:
+        t = t[1:]
+    return t.lstrip(' .,;:、，。；：）)】]').strip()
+
+
+def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = None) -> list:
+    """2D cluster option cells; row-major numbering A,B,C..."""
+    if blocks is None:
+        blocks = _ocr(img)
+    kept = []
+    img_w = img.width
+    for b in blocks:
+        # Drop anything outside the question area (status bar / bottom buttons).
+        if not (150 * img_w / 1920 < b['y0'] < 980):
+            continue
+        if b['x0'] <= img_w * 0.03:
+            continue
+        if '型题' in b['text'] or ':' in b['text'][:3]:
+            continue
+        # Timers/counters like "01:07:45" or "1/100" sit above the stem.
+        t = b['text'].replace(' ', '')
+        if re.fullmatch(r'\d{1,2}(:\d{1,2}){1,2}', t) or re.fullmatch(r'\d+/\d+', t):
+            continue
+        if len(b['text']) <= 8 and b['text'].replace('/', '').replace('.', '').isdigit():
+            continue
+        kept.append(b)
+
+    # Drop the stem. It is normally the topmost block and begins with a number
+    # ("3." / "12、"). Width is unreliable because options can be long, so only
+    # fall back to the widest-block heuristic when no numbered block is found.
+    if len(kept) > 1:
+        kept.sort(key=lambda b: b['y0'])
+        top = kept[0]
+        if re.match(r'^\s*\d+\s*[.、．]', top['text']):
+            kept = kept[1:]
+        else:
+            widths = sorted(b['width'] for b in kept)
+            median_w = widths[len(widths) // 2]
+            widest = max(kept, key=lambda b: b['width'])
+            if widest['width'] > 2.0 * max(median_w, 1) and widest['width'] > img_w * 0.18:
+                kept = [b for b in kept if b is not widest]
+    if not kept:
+        return []
+
+    row_tol, col_gap = 22, 90
+    kept.sort(key=lambda b: b['center_y'])
+    rows = []
+    for b in kept:
+        if rows and abs(b['center_y'] - rows[-1][-1]['center_y']) <= row_tol:
+            rows[-1].append(b)
+        else:
+            rows.append([b])
+    rows.sort(key=lambda r: sum(x['center_y'] for x in r) / len(r))
+
+    cells = []
+    for ri, row in enumerate(rows):
+        row.sort(key=lambda b: b['center_x'])
+        groups, cur, prev_right = [], [], None
+        for b in row:
+            if cur and prev_right is not None and (b['x0'] - prev_right) > col_gap:
+                groups.append(cur); cur = []
+            cur.append(b); prev_right = b['x1']
+        if cur:
+            groups.append(cur)
+        for g in groups:
+            cells.append({
+                'row': ri,
+                'x0': min(x['x0'] for x in g),
+                'x1': max(x['x1'] for x in g),
+                'y': int(sum(x['center_y'] for x in g) / len(g)),
+                'text': ''.join(x['text'] for x in g),
+                'confidence': min(float(x['confidence']) for x in g),
+            })
+    cells.sort(key=lambda c: (c['row'], c['x0']))
+    kept_cells = cells[:expected_count]
+    # All option circles are left-aligned in one column, so use the median text
+    # start as the column anchor. Per-cell x0 is unreliable: OCR sometimes reads
+    # the letter into the text ("A广柑"), which would skew that one cell.
+    if kept_cells:
+        import statistics
+        col_x0 = statistics.median(c['x0'] for c in kept_cells)
+        circle_x = max(int(col_x0 - 87), 20)
+    else:
+        col_x0, circle_x = 0, 70
+    out = []
+    for i, c in enumerate(kept_cells):
+        letter = chr(ord('A') + i)
+        text = c['text']
+        # A cell starting noticeably left of the column had the circled letter
+        # captured too ("A广柑"); drop it. Cells aligned with the column keep
+        # their text so a genuine "A型行为" is not damaged.
+        if c['x0'] < col_x0 - 10:
+            text = strip_leading_letter(text, letter)
+        else:
+            text = text.lstrip(' .,;:、，。；：）)】]').strip()
+        out.append({
+            'letter': letter,
+            'x': int((c['x0'] + c['x1']) / 2), 'y': c['y'],
+            'circle_x': circle_x,
+            'text': text, 'raw_text': c['text'], 'confidence': c['confidence'],
+        })
+    return out
+
+
+def locate_judge(img: Image.Image, flip: bool = False, blocks: list = None) -> dict:
+    """Locate correct/wrong buttons: text 正确/错误 -> green/red color -> position."""
+    if blocks is None:
+        blocks = _ocr(img)
+    # Button labels are short and live in the lower half of the screen.
+    # Long blocks are stems that merely contain 正确/错误 as words.
+    h = np.array(img).shape[0]
+    labels = [b for b in blocks if len(b['text']) <= 4 and b['center_y'] > h * 0.45]
+    c_words, w_words = ('正确', '对', '√', '是'), ('错误', '错', '×', '否')
+    cands_c = [b for b in labels if any(k in b['text'] for k in c_words)]
+    cands_w = [b for b in labels if any(k in b['text'] for k in w_words)]
+
+    if cands_c and cands_w:
+        c = max(cands_c, key=lambda b: b['confidence'])
+        w = max(cands_w, key=lambda b: b['confidence'])
+        result = {'correct': (int(c['center_x']), int(c['center_y'])),
+                  'wrong': (int(w['center_x']), int(w['center_y'])), 'method': 'text'}
+    else:
+        icons = detect_judge_icons(img)
+        if icons['detected']:
+            result = {'correct': icons['correct'], 'wrong': icons['wrong'], 'method': 'color'}
+        else:
+            cells = locate_options(img, 2, blocks)
+            if len(cells) < 2:
+                raise RuntimeError('Cannot locate judge buttons (no text, no color, <2 cells)')
+            # locate_options already returns row-major order (top-left first).
+            first, second = cells[0], cells[1]
+            result = {'correct': (first['x'], first['y']),
+                      'wrong': (second['x'], second['y']), 'method': 'position'}
+
+    if flip:
+        result['correct'], result['wrong'] = result['wrong'], result['correct']
+        result['method'] += '+flipped'
+    return result

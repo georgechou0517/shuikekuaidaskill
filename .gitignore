@@ -1,0 +1,21 @@
+# 自动生成的本地文件：记录本机 MuMu 安装路径，各人环境不同，不入库
+mumu_install_path.txt
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 常驻模式运行时文件（默认在系统 TEMP，此处兜底）
+ctl.txt
+state.json
+.live_cursor
+live.log
+
+# 打包产物（如需分发请到 Releases）
+*.zip
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

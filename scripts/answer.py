@@ -1,0 +1,238 @@
+"""answer.py — main entry: detect question, map answer, tap cells.
+
+Usage:
+  # inspect current screen
+  python answer.py inspect
+
+  # answer current question
+  python answer.py now --answer A              # single: A
+  python answer.py now --answer ACE            # multi: A,C,E
+  python answer.py now --answer 正确            # judge: correct
+  python answer.py now --answer 错误 --flip      # judge: wrong, swapped layout
+
+  # batch from an answer sheet (one answer per line, blank = skip)
+  python answer.py batch --file answers.txt
+
+  # force type when auto-detect is wrong
+  python answer.py now --answer B --type judge
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from device import find_mumu_root, discover_serial, connect, screenshot  # noqa: E402
+import device as dev  # noqa: E402
+import detect  # noqa: E402
+
+
+def get_device(vmindex: int = 0):
+    root = find_mumu_root()
+    serial = discover_serial(root, vmindex)
+    d = connect(serial)
+    return root, serial, d
+
+
+def parse_answer(ans: str, qtype: str) -> dict:
+    """Normalize answer string to a structured action."""
+    a = ans.strip().upper()
+    if qtype == 'judge':
+        if a in ('正确', 'TRUE', 'T', '对', '√', 'YES', 'A'):
+            return {'kind': 'judge', 'value': 'correct'}
+        if a in ('错误', 'FALSE', 'F', '错', '×', 'NO', 'B'):
+            return {'kind': 'judge', 'value': 'wrong'}
+        raise ValueError(f'Unrecognized judge answer: {ans}')
+    # single/multi: letters (a is already uppercased)
+    letters = [c for c in a if c.isalpha() and c.isascii()]
+    if not letters:
+        raise ValueError(f'No option letter found in: {ans}')
+    if qtype == 'single' and len(letters) > 1:
+        raise ValueError(f'Single-choice needs one letter, got: {ans}')
+    return {'kind': qtype, 'letters': letters}
+
+
+def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
+    cells = detect.locate_options(img, expected_count=expected_count, blocks=blocks)
+    if not cells:
+        raise RuntimeError('No option cells located')
+    by_letter = {c['letter']: c for c in cells}
+    tapped = []
+    for L in letters:
+        c = by_letter.get(L)
+        if not c:
+            raise RuntimeError(f'Option {L} not found (got {list(by_letter)})')
+        # Tap the circled letter: that is this app's hit target (verified). The
+        # text centre is only a fallback — no per-tap screenshot check, it costs
+        # a full Windows capture each time.
+        x, y = c['circle_x'], c['y']
+        d.click(x, y)
+        time.sleep(0.25)
+        tapped.append({'letter': L, 'x': x, 'y': y, 'text': c['text']})
+    return {'cells': cells, 'tapped': tapped}
+
+
+def tap_judge(d, img, correct: bool, flip: bool, blocks=None):
+    loc = detect.locate_judge(img, flip=flip, blocks=blocks)
+    target = loc['correct'] if correct else loc['wrong']
+    d.click(target[0], target[1])
+    return {'method': loc['method'], 'target': target, 'correct': correct}
+
+
+def cmd_inspect(args):
+    root, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    qtype = detect.detect_type(img, blocks)
+    quiz = detect.is_quiz_page(img, blocks)
+    # Off a quiz page the "options" are really list rows / menu items; returning
+    # them invites tapping a table of contents, so report none.
+    cells = detect.locate_options(img, expected_count=args.count, blocks=blocks) if quiz else []
+    print(json.dumps({
+        'serial': serial,
+        'mumu_root': root,
+        'capture': dev.LAST_CAPTURE_MODE,
+        'progress_from_tree': dev.read_progress(d),
+        'is_quiz_page': quiz,
+        'hint': None if quiz else 'NOT a quiz page: options hidden. Open a question first.',
+        'type': qtype,
+        'screen_text': [b['text'] for b in blocks],
+        'options': cells,
+        'judge_icons': detect.detect_judge_icons(img),
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_now(args):
+    root, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    if not detect.is_quiz_page(img, blocks):
+        raise RuntimeError('Not on a quiz page (no 交卷/下一题/进度). '
+                           'Open a question first, then retry.')
+    qtype = args.type or detect.detect_type(img, blocks)['type']
+    action = parse_answer(args.answer, qtype)
+    result = {
+        'serial': serial, 'detected_type': qtype,
+        'answer': args.answer, 'action': action,
+    }
+    if qtype == 'judge':
+        result['tap'] = tap_judge(d, img, action['value'] == 'correct', args.flip, blocks)
+    else:
+        result['tap'] = tap_single_or_multi(d, img, action['letters'], args.count, blocks)
+    # Optionally advance in the same process: saves a whole reconnect + startup
+    # cycle per question when driving a long list one item at a time.
+    if getattr(args, 'next', False):
+        time.sleep(0.3)
+        nxt = dev.click_button(d, ('下一题',))
+        result['next'] = nxt
+        time.sleep(getattr(args, 'delay', 1.2))
+        result['progress'] = dev.read_progress(d)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def cmd_batch(args):
+    answers = [ln.strip() for ln in Path(args.file).read_text(encoding='utf-8').splitlines()]
+    _, serial, d = get_device(args.vmindex)
+    print(f'batch: {len(answers)} answers, serial={serial}', file=sys.stderr)
+    for i, ans in enumerate(answers):
+        if not ans or ans.startswith('#'):
+            print(f'[{i+1}] skip (no next-page advance)', file=sys.stderr)
+            continue
+        img = screenshot(d)
+        blocks = detect._ocr(img)
+        if not detect.is_quiz_page(img, blocks):
+            raise RuntimeError(f'[{i+1}] not on a quiz page; stop batch. '
+                               'Open the question list and start from a question.')
+        qtype = args.type or detect.detect_type(img, blocks)['type']
+        action = parse_answer(ans, qtype)
+        if qtype == 'judge':
+            info = tap_judge(d, img, action['value'] == 'correct', args.flip, blocks)
+        else:
+            info = tap_single_or_multi(d, img, action['letters'], args.count, blocks)
+        print(f'[{i+1}] {qtype} {ans} -> {info}', file=sys.stderr)
+        if i < len(answers) - 1:
+            # Next button: accessibility tree first (exact bounds, no OCR),
+            # then OCR text, then explicit coordinates.
+            hit = dev.click_button(d, ('下一题',))
+            if hit['via'] == 'none':
+                img = screenshot(d)
+                blocks = detect._ocr(img)
+                btn = detect.find_button(blocks, ('下一题',))
+                if btn:
+                    d.click(int(btn['center_x']), int(btn['center_y']))
+                elif args.next_x is not None:
+                    d.click(args.next_x, args.next_y)
+                else:
+                    raise RuntimeError('Next button not found; pass --next-x/--next-y')
+            time.sleep(args.delay)
+    if args.submit:
+        print('batch done, submitting (user opted in)...', file=sys.stderr)
+        cmd_submit(argparse.Namespace(
+            vmindex=args.vmindex, delay=args.delay, after=None))
+    else:
+        print('batch done (not submitted; submit=false)', file=sys.stderr)
+
+
+def cmd_submit(args):
+    """Click 交卷 and confirm the dialog. Only call when the user opted in."""
+    _, _, d = get_device(args.vmindex)
+    hit = dev.click_button(d, ('交卷', '提交试卷'))
+    result = {'clicked': hit}
+    if hit['via'] == 'none':
+        raise RuntimeError('Submit button not found on screen.')
+    time.sleep(args.delay + 1.0)
+    # A confirmation dialog usually appears; confirm it via tree, then OCR.
+    # Avoid single-character keys like '是' — they can match unrelated widgets.
+    conf = dev.click_button(d, ('确认提交', '确定', '确认', '好的'))
+    if conf['via'] != 'none':
+        result['dialog'] = conf
+        time.sleep(args.delay)
+    if args.after:
+        screenshot(d).save(args.after)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--vmindex', type=int, default=0)
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    ins = sub.add_parser('inspect')
+    ins.add_argument('--count', type=int, default=6)
+    ins.set_defaults(func=cmd_inspect)
+
+    now = sub.add_parser('now')
+    now.add_argument('--answer', required=True)
+    now.add_argument('--type', choices=['single', 'multi', 'judge'])
+    now.add_argument('--count', type=int, default=6)
+    now.add_argument('--flip', action='store_true', help='swap correct/wrong for judge')
+    now.add_argument('--next', action='store_true',
+                     help='advance to the next question in the same run')
+    now.add_argument('--delay', type=float, default=1.2,
+                     help='wait after advancing when --next is used')
+    now.set_defaults(func=cmd_now)
+
+    bat = sub.add_parser('batch')
+    bat.add_argument('--file', required=True)
+    bat.add_argument('--type', choices=['single', 'multi', 'judge'])
+    bat.add_argument('--count', type=int, default=6)
+    bat.add_argument('--flip', action='store_true')
+    bat.add_argument('--next-x', type=int)
+    bat.add_argument('--next-y', type=int)
+    bat.add_argument('--delay', type=float, default=1.0)
+    bat.add_argument('--submit', action='store_true',
+                     help='submit after the last question (only when user opted in)')
+    bat.set_defaults(func=cmd_batch)
+
+    sub_p = sub.add_parser('submit', help='click 交卷 and confirm (opt-in only)')
+    sub_p.add_argument('--delay', type=float, default=1.0)
+    sub_p.add_argument('--after', help='optional path to save post-submit screenshot')
+    sub_p.set_defaults(func=cmd_submit)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == '__main__':
+    main()
