@@ -390,13 +390,15 @@ def _surface_box(a):
         idx = np.where(mask[y])[0]
         if len(idx):
             lefts[y] = idx[0]
-    head = lefts[:5]
-    head = head[head < cols]
-    if not len(head):
+    # Skip leading all-black rows (a window positioned partly off-screen), then
+    # use the first few content rows as the "full width" reference.
+    valid = np.where(lefts < cols)[0]
+    if not len(valid):
         return 0, 0, cols, rows
-    base_left = int(head.min())
+    first = int(valid[0])
+    base_left = int(lefts[first:first + 5].min())
     top = 0
-    for y in range(5, n):
+    for y in range(first, n):
         if lefts[y] < cols and lefts[y] > base_left + 20:
             top = y
             break
