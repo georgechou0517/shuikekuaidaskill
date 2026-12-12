@@ -19,6 +19,7 @@
 - **点击生效校验**：
   - tree 通道 — 读 `checked`，未选中自动重试；
   - ocr 通道 — 截图做像素判定（选中后圆圈变蓝：未选中蓝色占比 0.00，已选中 0.66），未生效自动重试并报告 `retried` / `still_unselected`。
+- **防截屏兜底**：App 设 `FLAG_SECURE` 时 `adb screencap` 全黑，自动改用 Windows 窗口截图——**只截 MuMu 客户区**，裁掉自带标签栏与 letterbox 黑边，再缩放回设备分辨率保证与 adb 同一坐标空间。**绝不截全屏、绝不抢焦点**；窗口被遮挡或超出屏幕时报错并提示，不偷偷置前。
 - **常驻模式** `live.py`：只加载一次 OCR，答案经 `ctl.txt` 收发，约 5–8 秒/题。
 - **补答空白题** `answer.py scan`：逐题翻页检查是否有选项处于选中态，只报告空白题并停在该题，已答的不碰。判定按 `checked` → `selected` → 像素三级。**全卷核验（`--rewind`）不由 AI 自行发起，交用户手动确认。**
 - **校准模式** `answer.py calibrate`：报屏幕比例/窗口状态/画面矩形，并用「OCR 文字中心 vs 控件树 bounds 中心」实测点击偏差，给出 `ok` 与处理建议。非 16:9 屏幕、竖屏 App、疑似点歪时使用；只报告不点击。
@@ -54,3 +55,5 @@
 - 许可：MIT。
 - 打包排除 `.git` 元数据（`package_skill.py` 用 `rglob('*')` 无排除能力，需临时移出）。
 - `.gitattributes` 统一 LF，避免 Windows 提交 CRLF。
+- `device.py` 导入时声明 **per-monitor DPI 感知**（`SetProcessDpiAwareness(2)`，回退 `SetProcessDPIAware`）；缺失会让缩放屏/副屏坐标漂移。
+- 代码审查：删除死代码 `detect.find_stem`；`row_is_selected` 由固定 `x_end=200` 改为按各选项 `x_hint` 取范围（原先 B1 型除 A 外都会被误判未选中）；`PrintWindow` 对 MuMu 必黑，按 hwnd 记忆避免每题重试。
