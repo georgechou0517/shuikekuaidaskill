@@ -8,9 +8,58 @@
 
 ---
 
+## v26.12.2 — 2026 年 12 月（第 2 次更新）
+
+首次以 v26.12.1 推送（截至 commit `9cbf0ac`）之后的全部更新。
+
+### 平台长期记忆
+
+- `platforms/` 目录，一个 App 一个 Markdown：`_template.md` 定义格式，`人卫.md` 为实测记录。
+- `device.detect_platform()` 按包名识别（`com.pmph.irenwei` → 人卫），只认精确命中；未知返回 `confidence: unknown`，**必须询问用户，禁止按界面文字猜测**。
+- 流程（SKILL.md 第 0.3 步）：`high` → 读对应文件并照做；`unknown` → 问用户后建档；边用边记（新题型 / 新控件 / 新坑 / 纠正旧记录）。
+- 人卫经验入库：A 型整行 `FrameLayout`（1868×70，中心 x=960）、B 型 `choice_gv` 内 44×44 RadioButton（y=828，x=142/375/608/841/1074）、关键 resource-id、计时器含「天」、分组标题「共」字、像素判据阈值。
+
+### 选项定位修正
+
+- **A1/A3/A4 型题也能走控件树**：此前误判为「自绘、只能 OCR」，实为整行 `FrameLayout`（`clickable=true`，无 resource-id）。错因是只筛 `checkable`/RadioButton 类名，把整行容器全漏掉。`locate_choice_buttons` 改为两级布局：小号 Radio/CheckBox → 整行可点容器。
+- **选中态判断优先控件树**：`checkable+checked` → `selected` → 像素。实测人卫 A 型题的 `checked`/`selected` **恒为 false**（选中态纯 canvas 绘制），只能像素；B 型题 `checked` 点完即变，不必截图。
+- `row_is_selected` 由固定 `x_end=200` 改为按各选项 `x_hint` 取范围——原实现下 B1 型除 A 外的选项都落在检测范围外，会被误判为未选中。
+
+### 补答与校准
+
+- **补答空白题** `answer.py scan`：逐题翻页检查是否有选项处于选中态，只报告空白题并停在该题，已答的不碰。`--rewind` 可回第 1 题全卷扫。
+- **禁止 AI 自行全卷核验**：`--rewind` 要翻上百题、数分钟且会挪走页面。核验交用户手动确认，仅用户明确要求才执行。
+- **校准模式** `answer.py calibrate`：报屏幕比例 / 窗口状态 / 画面矩形 / 缩放，并用「OCR 文字中心 vs 控件树 bounds 中心」实测偏差，给出 `ok` 与建议。只报告，不点击、不动窗口。
+
+### 截图安全与环境要求
+
+- **只截 MuMu 窗口，绝不截全屏**：`FLAG_SECURE` 使 adb 截图全黑时改用 Windows 截图——先试 `PrintWindow`（MuMu 走 Qt/GPU 必黑，校验后按 hwnd 记忆避免每题重试），再回退「客户区矩形截图」，且**截前用 `WindowFromPoint` 采样证明该矩形确实显示 MuMu**，否则报错。
+- **绝不抢焦点**：已移除全部 `SetForegroundWindow` / `ShowWindow` 逻辑。为截图把 MuMu 拽到前台会打断无边框全屏游戏；窗口被遮挡就报错、要求用户手动切前。
+- **必须 F11 全屏**：实测最大化会宽出 8px（client 1928×1044 vs 屏幕 1920×1080）致画面被裁；F11 恰好 `1920×1080 @ (0,0)`，与 adb 逐像素差 1.97、>30 像素仅 0.79%，OCR 与控件树中心偏差 ≤1px。
+- **画面矩形三步定位** `_surface_box`：中间行带定左右（避开标签栏）→ 顶部跳过横跨近全宽的行（标签栏）→ 区间内定上下。修复了 **F11 沉浸式竖屏 letterbox 不裁黑边**的严重问题（原实现只找标签栏上沿，无标签栏时返回整块，画面被压扁到约 1/3 宽）。竖屏实测画面 `(656,0,1263,1080)` = 607×1080，放大 1.78× 还原，坐标偏差 y ≤3px。
+- **多显示器**：按 MuMu 所在显示器（`MonitorFromWindow` + `GetMonitorInfoW`）判断尺寸 / 比例 / 超屏，不按主屏。
+- **per-monitor DPI 感知**：导入时 `SetProcessDpiAwareness(2)`。此前进程 unaware，缩放屏 / 副屏下 `ClientToScreen` 与截图像素不在同一坐标空间，点击必偏。
+- **竖屏 App 建议**（非强制）：16:9 横屏上跑手机竖屏 App 时，建议装《屏幕方向管理器》（北京快乐点屏科技有限公司）开启「横逆」模式强制横屏，提升清晰度。
+
+### 修复
+
+- **工具栏被当成选项 A**：`(0,42,1920,124)` 也是 `clickable=true` 且全屏宽，被整行判据误收，导致选项整体后移。整行判据加下界 `y0 > 屏高*0.18`。
+- **全角字母未剥离**：OCR 常输出 `Ａ腰穿`，改用 `unicodedata.normalize('NFKC')` 归一化。
+- **`calibrate` 静默失败**：缺少 `import re` 致 `re.match` 抛 `NameError` 被 `except` 吞掉，控件树解析全空、`samples=0`。已修，并把静默吞异常改为输出 `tree_error`。
+- **画面矩形检测在窗口部分出屏时失效**：前几行为纯黑时集合过滤为空即返回原图，改为先跳过前导全黑行。
+- **`scan` 到 `--limit` 时语义误导**：`note` 明确写「超出部分未检查」，不再暗示全卷无空白。
+
+### 工程
+
+- 删除死代码 `detect.find_stem`（已被 `find_stem_blocks` 取代）。
+- `window_state` 去掉未使用的参数；`calibrate` 的 `fit` 去掉「拿宽度当布尔」的脆弱写法。
+- `PrintWindow` 对 MuMu 必黑，按 hwnd 记入 `_PRINTWINDOW_DEAD`，常驻模式百题约省 20 秒。
+
+---
+
 ## v26.12.1 — 2026 年 12 月（第 1 次更新）
 
-首个可用版本，包含以下能力与修复。
+首个可用版本（commit `b5f054b` → `9cbf0ac`）。
 
 ### 核心能力
 
@@ -19,16 +68,9 @@
 - **点击生效校验**：
   - tree 通道 — 读 `checked`，未选中自动重试；
   - ocr 通道 — 截图做像素判定（选中后圆圈变蓝：未选中蓝色占比 0.00，已选中 0.66），未生效自动重试并报告 `retried` / `still_unselected`。
-- **防截屏兜底**：App 设 `FLAG_SECURE` 时 `adb screencap` 全黑，自动改用 Windows 窗口截图——**只截 MuMu 客户区**，裁掉自带标签栏与 letterbox 黑边，再缩放回设备分辨率保证与 adb 同一坐标空间。**绝不截全屏、绝不抢焦点**；窗口被遮挡或超出屏幕时报错并提示，不偷偷置前。
 - **常驻模式** `live.py`：只加载一次 OCR，答案经 `ctl.txt` 收发，约 5–8 秒/题。
-- **补答空白题** `answer.py scan`：逐题翻页检查是否有选项处于选中态，只报告空白题并停在该题，已答的不碰。判定按 `checked` → `selected` → 像素三级。**全卷核验（`--rewind`）不由 AI 自行发起，交用户手动确认。**
-- **校准模式** `answer.py calibrate`：报屏幕比例/窗口状态/画面矩形，并用「OCR 文字中心 vs 控件树 bounds 中心」实测点击偏差，给出 `ok` 与处理建议。非 16:9 屏幕、竖屏 App、疑似点歪时使用；只报告不点击。
-- **环境要求**：必须 **F11 全屏**（最大化会比屏幕宽 8px 导致截图被裁），且 MuMu 需在**所有窗口最前**（工具不抢焦点，不满足时提示用户手动切前）。
-- **多显示器**：按 MuMu 所在显示器判断尺寸/比例/超屏，不按主屏；进程声明 **per-monitor DPI 感知**（否则缩放屏坐标会偏）。
-- **竖屏 App 建议**：16:9 横屏屏幕上跑手机竖屏 App 时，建议安装《屏幕方向管理器》（北京快乐点屏科技有限公司）并开启「横逆」模式强制横屏，提升清晰度。**仅为建议，不强制。**
 - **答案带题号**：`11:A` 形式会校验当前题号，页面已翻页则拒绝点击（`stale answer`），防止错位答题。
 - **四级决策链**：用户给定 → 知识库 → 联网搜知识点 → 模型自身知识；另有**快速模式**（不查库不联网）。
-- **平台长期记忆**：按 App/平台分别沉淀经验（见 `platforms/`），减少重复摸索。
 
 ### 环境与安装
 
@@ -55,5 +97,3 @@
 - 许可：MIT。
 - 打包排除 `.git` 元数据（`package_skill.py` 用 `rglob('*')` 无排除能力，需临时移出）。
 - `.gitattributes` 统一 LF，避免 Windows 提交 CRLF。
-- `device.py` 导入时声明 **per-monitor DPI 感知**（`SetProcessDpiAwareness(2)`，回退 `SetProcessDPIAware`）；缺失会让缩放屏/副屏坐标漂移。
-- 代码审查：删除死代码 `detect.find_stem`；`row_is_selected` 由固定 `x_end=200` 改为按各选项 `x_hint` 取范围（原先 B1 型除 A 外都会被误判未选中）；`PrintWindow` 对 MuMu 必黑，按 hwnd 记忆避免每题重试。
