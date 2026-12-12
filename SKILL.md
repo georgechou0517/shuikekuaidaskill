@@ -48,11 +48,12 @@ os: windows
 
 **控件树永远是第一选择。** 本 skill 面向所有答题 App，不为某个 app 写死坐标：
 
-1. **先试 `device.locate_choice_buttons(d)`** —— 从控件树读 `RadioButton`/`CheckBox` 的 `bounds` 与 `checked`。命中就用它点击，并用 `checked` 校验。
-2. **只有控件树拿不到时才回退 OCR 坐标。** 此时**必须**在点击后用截图确认，不能点完就走：
-   - `device.row_is_selected(img, y)` 判断该行是否真的变成选中态；
+1. **先试 `device.locate_choice_buttons(d)`** —— 从控件树找可选目标：小号 `RadioButton`/`CheckBox`，或整行可点的 `FrameLayout`/`View`（详见「选项定位原理」）。命中就用其 `bounds` 中心点击。
+2. **只有控件树拿不到时才回退 OCR 坐标。** 无论走哪条通道，点击后**必须**确认是否真的选中，不能点完就走：
+   - 有 `checked` 的（radio）→ 读 `checked`；
+   - 无 `checked` 的（整行 FrameLayout）→ 用 `device.row_is_selected(img, y)` 判断像素是否变蓝；
    - 未生效 → 自动重试一次；仍未生效 → 结果里出现 `still_unselected`，**如实报告给用户，不要假装答上了**。
-   - 这一步是强制的。自绘选项（如 A3 型题）没有 `checked`，跳过校验就会让"点了没反应"完全不可见。
+   - 这一步是强制的。A 型题的选项行没有 `checked`，跳过校验就会让"点了没反应"完全不可见。
 
 > 判断依据不要靠猜：`inspect` 的 `options_source` 会告诉你走的 `tree` 还是 `ocr`。看到 `ocr` 就该预期有像素校验，没有就是流程走错了。
 
@@ -523,9 +524,15 @@ python scripts/answer.py submit            # 点「交卷」并在弹窗里点�
 
 ### 一级：控件树（`device.locate_choice_buttons`）
 
-选项按钮是**真实控件**（`RadioButton`/`CheckBox`），直接读 `bounds` 取中心点击，并读 `checked` 确认是否选中。判据：类名以 RadioButton/CheckBox 结尾、`text` 不含「上一题/下一题/交卷」等导航词、尺寸够小（`h ≤ 140`、`w ≤ 420`）以排除三分屏宽的底部按钮。数量 2–8 才采用，按 `(y, x)` 排序即 A/B/C/D/E。
+依次尝试两种布局，命中即用：
 
-> **为什么必须先试控件树**：B1/B2 型题的**选项文字**在屏幕上半部（`answer_lv` 列表），而**可点击的按钮**在下半部一排（`choice_gv` 里的 5 个 RadioButton，如 `y=828`、x 分别 142/375/608/841/1074）。OCR 只能看到文字位置，按它去点会**点在上半部的空白处**，完全无效。实测踩过。
+1. **小号可选控件**（`RadioButton`/`CheckBox`，尺寸小）：典型是 B1/B2 型题——选项文字在别处，真正可点的是底部一排 5 个 radio。
+2. **整行可点的行容器**（`clickable=true`、宽度接近满屏、高 40–160、位于底部导航之上）：典型是 A1/A3/A4 型题——每个选项就是一行 `FrameLayout`（如 1868×70，自身 `text` 为空，文字由子节点自绘）。点行中心即可。
+
+> **务必两种都试**。早期只按第 1 种筛选，把 A 型题的整行 `FrameLayout` 全漏了，误判成"控件树读不到、只能 OCR"——于是白白回到 OCR 坐标，还失去了精确性。这是实测踩过的坑。
+
+> **为什么控件树优先**：B 型题的选项文字在屏幕上半部、按钮在下半部，按文字坐标点击会落在空白处；A 型题虽能靠整行热区"碰巧"点中，但坐标依赖文字位置推算，不如控件 `bounds` 精确。
+> 校验方式也不同：radio 有 `checked` 可直接读；`FrameLayout` 没有，必须用像素判据（见下）。
 
 ### 二级：OCR（`detect.locate_options`）
 

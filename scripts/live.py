@@ -122,17 +122,24 @@ def apply(d, answer: str) -> dict:
                 time.sleep(0.25)
                 tapped.append({'letter': L, 'x': b['x'], 'y': b['y'],
                                'source': 'tree'})
-            # Verify against the radio state; retry once if a tap was swallowed.
+            # Verify the taps. `checked` wins when the widget maintains it;
+            # full-width FrameLayout rows have none, so fall back to pixels.
             after = {c['letter']: c['checked'] for c in dev.locate_choice_buttons(d)}
-            if after:
+            if any(after.values()):
                 missed = [L for L in act['letters'] if not after.get(L)]
-                for L in missed:
-                    b = by_letter[L]
-                    d.click(b['x'], b['y'])
-                    time.sleep(0.3)
-                if missed:
-                    tapped.append({'retried': missed,
-                                   'checked_after': [k for k, v in after.items() if v]})
+            else:
+                shot = screenshot(d)
+                missed = [L for L in act['letters']
+                          if not dev.row_is_selected(shot, by_letter[L]['y'])]
+            for L in missed:
+                b = by_letter[L]
+                d.click(b['x'], b['y'])
+                time.sleep(0.3)
+            if missed:
+                shot = screenshot(d)
+                still = [L for L in act['letters']
+                         if not dev.row_is_selected(shot, by_letter[L]['y'])]
+                tapped.append({'retried': missed, 'still_unselected': still})
         else:
             cells = detect.locate_options(img, expected_count=6, blocks=blocks)
             by_letter = {c['letter']: c for c in cells}

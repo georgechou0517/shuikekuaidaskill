@@ -254,21 +254,42 @@ NAV_WORDS = ('上一题', '下一题', '交卷', '返回', '提交', '确认', '
 
 
 def locate_choice_buttons(d: u2.Device) -> list:
-    """Tappable answer buttons ordered A/B/C/D/E, read from the control tree.
+    """Tappable answer targets ordered A/B/C/D/E, read from the control tree.
 
-    The app paints question text (pixels only — OCR required), but the answer
-    radios are genuine widgets. Their bounds are exact, whereas OCR only sees
-    the *text* positions: in B1-type questions those texts sit in a list at the
-    top while the real buttons form a row near the bottom, so OCR coordinates
-    land in empty space. Returns [] when nothing plausible is found, letting the
-    caller fall back to OCR.
+    Two layouts exist in practice, tried in order:
+
+    1. **Radio/Checkbox** (e.g. B1-type): the option text sits in a separate
+       list, the real targets are 5 small radios in a row near the bottom.
+    2. **Full-width clickable rows** (e.g. A1/A3-type): each option is a
+       `FrameLayout` spanning almost the whole width, `clickable=true`, its own
+       `text` empty because the label is painted by children. Missing these was
+       an earlier bug — filtering only on `checkable`/`RadioButton` skipped them
+       and the caller fell back to OCR unnecessarily.
+
+    Returns [] when neither layout is found, so callers can fall back to OCR.
     """
     import xml.etree.ElementTree as ET
     try:
         root = ET.fromstring(d.dump_hierarchy())
     except (ET.ParseError, TypeError):
         return []
-    cells = []
+    try:
+        dev_w, dev_h = _device_size(d)
+    except Exception:
+        dev_w, dev_h = 1920, 1080
+
+    def bounds_of(n):
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', ''))
+        return tuple(map(int, m.groups())) if m else None
+
+    def as_cell(n, x0, y0, x1, y1):
+        return {'x': (x0 + x1) // 2, 'y': (y0 + y1) // 2,
+                'bounds': (x0, y0, x1, y1),
+                'checked': n.get('checked') == 'true',
+                'enabled': n.get('enabled') != 'false'}
+
+    # --- Layout 1: checkable radios -------------------------------------------------
+    radios = []
     for n in root.iter('node'):
         cls = n.get('class', '') or ''
         if not (cls.endswith('RadioButton') or cls.endswith('CheckBox')):
@@ -276,26 +297,47 @@ def locate_choice_buttons(d: u2.Device) -> list:
         txt = (n.get('text', '') or n.get('content-desc', '') or '').strip()
         if any(w in txt for w in NAV_WORDS):
             continue
-        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', ''))
-        if not m:
+        b = bounds_of(n)
+        if not b:
             continue
-        x0, y0, x1, y1 = map(int, m.groups())
+        x0, y0, x1, y1 = b
         w, h = x1 - x0, y1 - y0
-        if w <= 0 or h <= 0:
+        if w <= 0 or h <= 0 or h > 140 or w > 420:
             continue
-        # Answer radios are small circles; footer buttons span ~1/3 of the width.
-        if h > 140 or w > 420:
+        radios.append(as_cell(n, x0, y0, x1, y1))
+    if 2 <= len(radios) <= 8:
+        radios.sort(key=lambda c: (c['y'], c['x']))
+        for i, c in enumerate(radios):
+            c['letter'] = chr(ord('A') + i)
+        return radios
+
+    # --- Layout 2: full-width clickable rows ---------------------------------------
+    rows = []
+    for n in root.iter('node'):
+        if n.get('clickable') != 'true':
             continue
-        cells.append({'x': (x0 + x1) // 2, 'y': (y0 + y1) // 2,
-                      'bounds': (x0, y0, x1, y1),
-                      'checked': n.get('checked') == 'true',
-                      'enabled': n.get('enabled') != 'false'})
-    if not (2 <= len(cells) <= 8):
-        return []
-    cells.sort(key=lambda c: (c['y'], c['x']))
-    for i, c in enumerate(cells):
-        c['letter'] = chr(ord('A') + i)
-    return cells
+        txt = (n.get('text', '') or n.get('content-desc', '') or '').strip()
+        if any(w in txt for w in NAV_WORDS):
+            continue
+        b = bounds_of(n)
+        if not b:
+            continue
+        x0, y0, x1, y1 = b
+        w, h = x1 - x0, y1 - y0
+        # Option rows are tall-ish, nearly full width, above the footer bar.
+        if not (40 <= h <= 160):
+            continue
+        if w < dev_w * 0.5:
+            continue
+        if y0 > dev_h * 0.88:
+            continue
+        rows.append(as_cell(n, x0, y0, x1, y1))
+    if 2 <= len(rows) <= 8:
+        rows.sort(key=lambda c: (c['y'], c['x']))
+        for i, c in enumerate(rows):
+            c['letter'] = chr(ord('A') + i)
+        return rows
+    return []
 
 
 def row_is_selected(img, y: int, x_end: int = 200, r: int = 26,

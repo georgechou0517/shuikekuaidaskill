@@ -74,17 +74,26 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
             cells.append({**b,
                           'text': ocr_cells[i]['text'] if i < len(ocr_cells) else '',
                           'raw_text': ocr_cells[i].get('raw_text', '') if i < len(ocr_cells) else ''})
-        # Confirm the tap actually registered: radio `checked` is authoritative,
-        # unlike the old approach which could only infer it from the counter.
+        # Confirm the tap registered. Prefer the radio `checked` flag, but only
+        # when the widget actually maintains it: full-width FrameLayout rows
+        # (A1/A3-type) are clickable yet have no `checked`, so they stay False
+        # and would look like failed taps forever. In that case verify by pixels.
         after = {c['letter']: c['checked'] for c in dev.locate_choice_buttons(d)}
-        if after:
+        if any(after.values()):
             missed = [L for L in letters if not after.get(L)]
-            if missed:
-                for L in missed:
-                    b = by_letter[L]
-                    d.click(b['x'], b['y'])
-                    time.sleep(0.3)
-                tapped.append({'retried': missed})
+        else:
+            shot = screenshot(d)
+            missed = [L for L in letters
+                      if not dev.row_is_selected(shot, by_letter[L]['y'])]
+        if missed:
+            for L in missed:
+                b = by_letter[L]
+                d.click(b['x'], b['y'])
+                time.sleep(0.3)
+            shot = screenshot(d)
+            still = [L for L in letters
+                     if not dev.row_is_selected(shot, by_letter[L]['y'])]
+            tapped.append({'retried': missed, 'still_unselected': still})
         return {'cells': cells, 'tapped': tapped, 'source': 'tree'}
     if not ocr_cells:
         raise RuntimeError('No option cells located (neither tree nor OCR)')
