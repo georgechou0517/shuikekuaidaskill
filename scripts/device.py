@@ -29,14 +29,26 @@ if sys.platform == 'win32':
 import uiautomator2 as u2
 
 
-CACHE_FILE = Path(__file__).resolve().parent.parent / 'mumu_install_path.txt'
+# Kept in the user profile, NOT inside the skill directory: a local install path
+# must never end up in a published package, and re-installing the skill should
+# not lose it. (An earlier version wrote it next to SKILL.md and it leaked into
+# the release zip.)
+CACHE_FILE = Path.home() / '.workbuddy' / 'shuikekuaida_mumu_path.txt'
+_LEGACY_CACHE = Path(__file__).resolve().parent.parent / 'mumu_install_path.txt'
 
 
 def find_mumu_root() -> str:
     """Locate MuMu install root. Returns path containing nx_main\\mumu-cli.exe."""
     candidates = []
-    if CACHE_FILE.exists():
-        candidates.append(CACHE_FILE.read_text(encoding='utf-8').strip())
+    for cache in (CACHE_FILE, _LEGACY_CACHE):
+        if cache.exists():
+            try:
+                v = cache.read_text(encoding='utf-8').strip()
+            except Exception:
+                v = ''
+            if v:
+                candidates.append(v)
+            break
     # registry via winreg (no reg.exe dependency)
     try:
         import winreg
@@ -52,8 +64,9 @@ def find_mumu_root() -> str:
     candidates += [
         r'C:\Program Files\Netease\MuMu Player 12',
         r'D:\Program Files\Netease\MuMu Player 12',
-        r'E:\MuMuPlayer',
+        r'E:\Program Files\Netease\MuMu Player 12',
         r'D:\MuMuPlayer',
+        r'E:\MuMuPlayer',
     ]
     for root in candidates:
         if not root:
@@ -62,7 +75,9 @@ def find_mumu_root() -> str:
                     r'shell\MuMuManager.exe'):
             if (Path(root) / rel).exists():
                 return root
-    raise RuntimeError('MuMu not found. Set mumu_install_path.txt to the install root.')
+    raise RuntimeError(
+        'MuMu not found. Write the install root (one line) to '
+        + str(CACHE_FILE))
 
 
 MYMUU_MIN_VERSION = (4, 0, 0, 3179)  # official floor for the CLI, see SKILL.md

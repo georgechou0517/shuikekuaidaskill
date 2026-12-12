@@ -89,9 +89,9 @@ python scripts/preflight.py
 {
   "all_ok": true,
   "checks": [
-    {"name": "mumu_installed", "ok": true,  "detail": "E:\\MuMuPlayer"},
+    {"name": "mumu_installed", "ok": true,  "detail": "D:\\Program Files\\Netease\\MuMu Player 12"},
     {"name": "cli_version",    "ok": true,  "detail": "6.8.8.0 (>= 4.0.0.3179)"},
-    {"name": "adb_debug",      "ok": true,  "detail": "实例0已启动, ADB串口=192.168.1.9:5555"},
+    {"name": "adb_debug",      "ok": true,  "detail": "实例0已启动, ADB串口=emulator-5554"},
     {"name": "python_deps",    "ok": true,  "detail": "全部就绪"}
   ]
 }
@@ -138,13 +138,21 @@ AI 会问你四个问题（见下一节），答完它就开始。
 
 **Q：提示「找不到 MuMu」，但我明明装了？**
 
-把安装路径写进 skill 目录下的 `mumu_install_path.txt`，一行就够：
+把安装路径写进**用户目录**下的缓存文件（一行就够）：
 
 ```
-E:\MuMuPlayer
+%USERPROFILE%\.workbuddy\shuikekuaida_mumu_path.txt
+```
+
+内容示例：
+
+```
+D:\Program Files\Netease\MuMu Player 12
 ```
 
 （路径里应该能看到 `nx_main\mumu-cli.exe` 这个文件）
+
+> 注意：这个文件放在用户目录而**不是 skill 目录**。放在 skill 里会被一起打包分发，既泄露你的安装路径，别人拿到也是错的。
 
 **Q：提示「ADB 连接失败」？**
 
@@ -285,23 +293,27 @@ shuikekuaida-skill/
 
 ## 打包分发（给 SkillHub 等平台）
 
-用官方 `package_skill.py` 打包，**打包前把这两样移出去**（脚本不读 `.gitignore`，会一并打进去）：
+用官方 `package_skill.py` 打包。**只需移出 `.git`**（脚本用 `rglob('*')`，不读 `.gitignore`）：
 
 ```bash
-# 1. 移出 .git 与本机路径缓存
-mv .git /tmp/ && mv mumu_install_path.txt /tmp/
-# 2. 打包
-python <skill-creator>/scripts/package_skill.py <本目录>
-# 3. 移回
-mv /tmp/.git . && mv /tmp/mumu_install_path.txt .
+mv .git /tmp/ && python <skill-creator>/scripts/package_skill.py <本目录> ; mv /tmp/.git .
 ```
 
-理由：
+本机安装路径缓存已改放到 `%USERPROFILE%\.workbuddy\`，不在 skill 目录内，因此不会再被打进包。
 
-- `.git` 是仓库元数据，包里不该有。
-- `mumu_install_path.txt` 记录的是**本机 MuMu 安装路径**（如 `E:\MuMuPlayer`），打进去既泄露本机信息，别人装了还会读到无效缓存（代码会重新探测，不至于报错，但没必要）。
+> 若目录里仍有旧版遗留的 `mumu_install_path.txt`（早期版本写在这里），打包前删掉或移走即可；代码会优先读用户目录那份。
 
 正常产物应为 **14 个文件**：`.gitattributes`、`.gitignore`、`CHANGELOG.md`、`LICENSE`、`README.md`、`SKILL.md`、`platforms/_template.md`、`platforms/人卫.md`、`references/question_types.md`、`scripts/` 下 5 个 `.py`。
+
+## 分发包自检
+
+打包前建议扫一遍，确认没有本机路径、内网 IP、用户名等：
+
+```bash
+grep -rnE '[A-Za-z]:[\\/]|192\.168\.|10\.[0-9]+\.' --include='*.md' --include='*.py' .
+```
+
+（示例中的路径与串口均为通用占位值。）
 
 ---
 

@@ -56,6 +56,12 @@
 - `window_state` 去掉未使用的参数；`calibrate` 的 `fit` 去掉「拿宽度当布尔」的脆弱写法。
 - `PrintWindow` 对 MuMu 必黑，按 hwnd 记入 `_PRINTWINDOW_DEAD`，常驻模式百题约省 20 秒。
 
+### 分发安全
+
+- **本机安装路径缓存移出 skill 目录**：改存 `%USERPROFILE%\.workbuddy\shuikekuaida_mumu_path.txt`。原先写在 `SKILL.md` 同级，打包时会被一并分发——既泄露本机路径，别人拿到也是无效缓存。旧位置仍兼容读取（`_LEGACY_CACHE`），不影响已装用户。
+- **文档示例脱敏**：`preflight` 示例输出中的真实内网 IP（`192.168.1.9`）与本机安装路径（`E:\MuMuPlayer`）已换成通用占位值（`emulator-5554`、`D:\Program Files\Netease\MuMu Player 12`）。
+- README 新增「分发包自检」：给出 `grep` 命令，打包前扫盘符路径与内网 IP。
+
 ---
 
 ## v26.12.1 — 2026 年 12 月（第 1 次更新）
