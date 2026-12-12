@@ -107,15 +107,43 @@ def apply(d, answer: str) -> dict:
         tapped.append({'judge': '正确' if act['correct'] else '错误', 'x': x, 'y': y})
         time.sleep(0.3)
     else:
-        cells = detect.locate_options(img, expected_count=6, blocks=blocks)
-        by_letter = {c['letter']: c for c in cells}
-        for L in act['letters']:
-            c = by_letter.get(L)
-            if not c:
-                return {'error': f'option {L} not found', 'had': list(by_letter)}
-            d.click(c['circle_x'], c['y'])
-            time.sleep(0.25)
-            tapped.append({'letter': L, 'text': c['text']})
+        # Prefer real widgets — in B1-type questions the option *text* sits in a
+        # list up top while the tappable radios form a row near the bottom, so
+        # OCR-derived coordinates would click empty space.
+        buttons = dev.locate_choice_buttons(d)
+        if buttons:
+            by_letter = {b['letter']: b for b in buttons}
+            for L in act['letters']:
+                b = by_letter.get(L)
+                if not b:
+                    return {'error': f'option {L} not found in tree',
+                            'had': list(by_letter)}
+                d.click(b['x'], b['y'])
+                time.sleep(0.25)
+                tapped.append({'letter': L, 'x': b['x'], 'y': b['y'],
+                               'source': 'tree'})
+            # Verify against the radio state; retry once if a tap was swallowed.
+            after = {c['letter']: c['checked'] for c in dev.locate_choice_buttons(d)}
+            if after:
+                missed = [L for L in act['letters'] if not after.get(L)]
+                for L in missed:
+                    b = by_letter[L]
+                    d.click(b['x'], b['y'])
+                    time.sleep(0.3)
+                if missed:
+                    tapped.append({'retried': missed,
+                                   'checked_after': [k for k, v in after.items() if v]})
+        else:
+            cells = detect.locate_options(img, expected_count=6, blocks=blocks)
+            by_letter = {c['letter']: c for c in cells}
+            for L in act['letters']:
+                c = by_letter.get(L)
+                if not c:
+                    return {'error': f'option {L} not found', 'had': list(by_letter)}
+                d.click(c['circle_x'], c['y'])
+                time.sleep(0.25)
+                tapped.append({'letter': L, 'x': c['circle_x'], 'y': c['y'],
+                               'text': c['text'], 'source': 'ocr'})
 
     time.sleep(0.3)
     nxt = click_button(d, ('下一题',))

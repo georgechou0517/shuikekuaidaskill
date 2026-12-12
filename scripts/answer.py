@@ -54,23 +54,52 @@ def parse_answer(ans: str, qtype: str) -> dict:
 
 
 def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
-    cells = detect.locate_options(img, expected_count=expected_count, blocks=blocks)
-    if not cells:
-        raise RuntimeError('No option cells located')
-    by_letter = {c['letter']: c for c in cells}
+    ocr_cells = detect.locate_options(img, expected_count=expected_count, blocks=blocks)
+    # Real widgets win: exact bounds, plus a `checked` flag we can verify.
+    # OCR is only needed for the *text*, which the app paints as pixels.
+    buttons = dev.locate_choice_buttons(d)
+    if buttons:
+        by_letter = {b['letter']: b for b in buttons}
+        tapped = []
+        for L in letters:
+            b = by_letter.get(L)
+            if not b:
+                raise RuntimeError(f'Option {L} not found in tree (got {list(by_letter)})')
+            d.click(b['x'], b['y'])
+            time.sleep(0.25)
+            tapped.append({'letter': L, 'x': b['x'], 'y': b['y'], 'source': 'tree'})
+        cells = []
+        for b in buttons:
+            i = ord(b['letter']) - 65
+            cells.append({**b,
+                          'text': ocr_cells[i]['text'] if i < len(ocr_cells) else '',
+                          'raw_text': ocr_cells[i].get('raw_text', '') if i < len(ocr_cells) else ''})
+        # Confirm the tap actually registered: radio `checked` is authoritative,
+        # unlike the old approach which could only infer it from the counter.
+        after = {c['letter']: c['checked'] for c in dev.locate_choice_buttons(d)}
+        if after:
+            missed = [L for L in letters if not after.get(L)]
+            if missed:
+                for L in missed:
+                    b = by_letter[L]
+                    d.click(b['x'], b['y'])
+                    time.sleep(0.3)
+                tapped.append({'retried': missed})
+        return {'cells': cells, 'tapped': tapped, 'source': 'tree'}
+    if not ocr_cells:
+        raise RuntimeError('No option cells located (neither tree nor OCR)')
+    by_letter = {c['letter']: c for c in ocr_cells}
     tapped = []
     for L in letters:
         c = by_letter.get(L)
         if not c:
             raise RuntimeError(f'Option {L} not found (got {list(by_letter)})')
-        # Tap the circled letter: that is this app's hit target (verified). The
-        # text centre is only a fallback — no per-tap screenshot check, it costs
-        # a full Windows capture each time.
+        # OCR fallback taps the circled letter left of the text.
         x, y = c['circle_x'], c['y']
         d.click(x, y)
         time.sleep(0.25)
         tapped.append({'letter': L, 'x': x, 'y': y, 'text': c['text']})
-    return {'cells': cells, 'tapped': tapped}
+    return {'cells': ocr_cells, 'tapped': tapped, 'source': 'ocr'}
 
 
 def tap_judge(d, img, correct: bool, flip: bool, blocks=None):
@@ -88,7 +117,19 @@ def cmd_inspect(args):
     quiz = detect.is_quiz_page(img, blocks)
     # Off a quiz page the "options" are really list rows / menu items; returning
     # them invites tapping a table of contents, so report none.
-    cells = detect.locate_options(img, expected_count=args.count, blocks=blocks) if quiz else []
+    cells, source = [], None
+    if quiz:
+        # Same precedence as the tap path: tree buttons first, OCR for text.
+        buttons = dev.locate_choice_buttons(d)
+        ocr_cells = detect.locate_options(img, expected_count=args.count, blocks=blocks)
+        if buttons:
+            for b in buttons:
+                i = ord(b['letter']) - 65
+                b['text'] = ocr_cells[i]['text'] if i < len(ocr_cells) else ''
+                b['raw_text'] = ocr_cells[i].get('raw_text', '') if i < len(ocr_cells) else ''
+            cells, source = buttons, 'tree'
+        else:
+            cells, source = ocr_cells, 'ocr'
     print(json.dumps({
         'serial': serial,
         'mumu_root': root,
@@ -97,6 +138,7 @@ def cmd_inspect(args):
         'is_quiz_page': quiz,
         'hint': None if quiz else 'NOT a quiz page: options hidden. Open a question first.',
         'type': qtype,
+        'options_source': source,
         'screen_text': [b['text'] for b in blocks],
         'options': cells,
         'judge_icons': detect.detect_judge_icons(img),

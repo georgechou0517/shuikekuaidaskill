@@ -250,6 +250,54 @@ def grab_windows(d: u2.Device):
     return shot.crop((0, top, w, h)).resize((dev_w, dev_h))
 
 
+NAV_WORDS = ('上一题', '下一题', '交卷', '返回', '提交', '确认', '取消', '保存', '退出')
+
+
+def locate_choice_buttons(d: u2.Device) -> list:
+    """Tappable answer buttons ordered A/B/C/D/E, read from the control tree.
+
+    The app paints question text (pixels only — OCR required), but the answer
+    radios are genuine widgets. Their bounds are exact, whereas OCR only sees
+    the *text* positions: in B1-type questions those texts sit in a list at the
+    top while the real buttons form a row near the bottom, so OCR coordinates
+    land in empty space. Returns [] when nothing plausible is found, letting the
+    caller fall back to OCR.
+    """
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(d.dump_hierarchy())
+    except (ET.ParseError, TypeError):
+        return []
+    cells = []
+    for n in root.iter('node'):
+        cls = n.get('class', '') or ''
+        if not (cls.endswith('RadioButton') or cls.endswith('CheckBox')):
+            continue
+        txt = (n.get('text', '') or n.get('content-desc', '') or '').strip()
+        if any(w in txt for w in NAV_WORDS):
+            continue
+        m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', ''))
+        if not m:
+            continue
+        x0, y0, x1, y1 = map(int, m.groups())
+        w, h = x1 - x0, y1 - y0
+        if w <= 0 or h <= 0:
+            continue
+        # Answer radios are small circles; footer buttons span ~1/3 of the width.
+        if h > 140 or w > 420:
+            continue
+        cells.append({'x': (x0 + x1) // 2, 'y': (y0 + y1) // 2,
+                      'bounds': (x0, y0, x1, y1),
+                      'checked': n.get('checked') == 'true',
+                      'enabled': n.get('enabled') != 'false'})
+    if not (2 <= len(cells) <= 8):
+        return []
+    cells.sort(key=lambda c: (c['y'], c['x']))
+    for i, c in enumerate(cells):
+        c['letter'] = chr(ord('A') + i)
+    return cells
+
+
 def click_button(d: u2.Device, keywords) -> dict:
     """Tap a footer button via the accessibility tree (exact bounds, no OCR).
 

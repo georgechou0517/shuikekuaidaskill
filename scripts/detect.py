@@ -159,21 +159,30 @@ def _dominant_column(blocks: list, tol: int = 50) -> list:
     return best
 
 
-def find_stem(blocks: list):
-    """Locate the question stem among candidate blocks.
+def find_stem_blocks(blocks: list) -> list:
+    """All header/stem blocks that must not be treated as options.
 
-    Primary signal: a trailing score marker like "(1分)" / "（2 分）". It is an
-    app UI token, so options essentially never carry it — far more reliable than
-    position or width. Fallback: a leading question number ("3." / "12、").
-    Returns None when neither matches, so the caller deletes nothing.
+    Two independent signals, both applied (a B1 group header and its question
+    can appear together):
+      * ends with a score marker — "(1分)", "（2 分）", and also "(共3分)"
+        where a character sits between the paren and the digit;
+      * starts with a question number — "78." but NOT "1.5倍" (digit follows).
     """
-    scored = [b for b in blocks if re.search(r'[（(]\s*\d+\s*分', b['text'])]
-    if scored:
-        return max(scored, key=lambda b: b['width'])
-    numbered = [b for b in blocks if re.match(r'^\s*\d+\s*[.、．]', b['text'])]
-    if numbered:
-        return max(numbered, key=lambda b: b['width'])
-    return None
+    score_re = re.compile(r'[（(][^）)]{0,6}\d+\s*分\s*[)）]?\s*$')
+    num_re = re.compile(r'^\s*\d+\s*[.、．](?!\d)')
+    drop = []
+    for b in blocks:
+        t = b['text'].strip()
+        if score_re.search(t) or num_re.match(t):
+            drop.append(b)
+    return drop
+
+
+def find_stem(blocks: list):
+    """The single most likely stem (widest match) — kept for callers that need
+    one block; locate_options drops every match via find_stem_blocks."""
+    cands = find_stem_blocks(blocks)
+    return max(cands, key=lambda b: b['width']) if cands else None
 
 
 def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = None) -> list:
@@ -197,12 +206,14 @@ def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = Non
             continue
         kept.append(b)
 
-    # Drop the stem. Prefer the trailing "(1分)" score marker — an app UI token
-    # that options do not carry — and fall back to the leading question number.
+    # Drop every header/stem block: B1-type questions show a group header
+    # ("(78-80)共用备选答案 (共3分)") *and* the question stem above the options,
+    # so dropping just one leaves the other to take slot A.
     if len(kept) > 1:
-        stem = find_stem(kept)
-        if stem is not None:
-            kept = [b for b in kept if b is not stem]
+        drop = find_stem_blocks(kept)
+        if drop:
+            drop_ids = {id(b) for b in drop}
+            kept = [b for b in kept if id(b) not in drop_ids]
 
     # Keep only the dominant left-aligned column when it clearly dominates.
     # The 60% floor protects 2-per-row grid layouts: there each column holds

@@ -471,7 +471,27 @@ python scripts/answer.py submit            # 点「交卷」并在弹窗里点�
 
 ## 选项定位原理
 
-`detect.locate_options()`：OCR 文本块 → 按 Y 聚成视觉行 → 行内按 X 间隙切分单元格 → 行优先编号 A/B/C…。因此兼容单列、2×2、2×3、3×2 等网格布局。**不依赖圆圈字母 OCR**（圆圈内字母常被误识别成数字，已验证），只锚定选项文字。已用真实截图与合成网格图双重验证。
+**优先级：控件树 ≈ 首选，OCR = 兜底。**
+
+### 一级：控件树（`device.locate_choice_buttons`）
+
+选项按钮是**真实控件**（`RadioButton`/`CheckBox`），直接读 `bounds` 取中心点击，并读 `checked` 确认是否选中。判据：类名以 RadioButton/CheckBox 结尾、`text` 不含「上一题/下一题/交卷」等导航词、尺寸够小（`h ≤ 140`、`w ≤ 420`）以排除三分屏宽的底部按钮。数量 2–8 才采用，按 `(y, x)` 排序即 A/B/C/D/E。
+
+> **为什么必须先试控件树**：B1/B2 型题的**选项文字**在屏幕上半部（`answer_lv` 列表），而**可点击的按钮**在下半部一排（`choice_gv` 里的 5 个 RadioButton，如 `y=828`、x 分别 142/375/608/841/1074）。OCR 只能看到文字位置，按它去点会**点在上半部的空白处**，完全无效。实测踩过。
+
+### 二级：OCR（`detect.locate_options`）
+
+控件树拿不到时（文字与按钮都是自绘）才用：OCR 文本块 → 按 Y 聚成视觉行 → 行内按 X 间隙切分单元格 → 行优先编号 A/B/C…，点击文字左侧圆圈（`circle_x`）。兼容单列、2×2、2×3 等网格。
+
+### 文字与坐标的分离
+
+选项**文字**仍从 OCR 取（app 自绘，控件树里为空），与控件树按钮**按序号一一对应**。所以 `inspect` 输出的 `options_source` 会标明 `tree` 或 `ocr`。
+
+### 题干/标题剔除
+
+`find_stem_blocks()` 同时剔除两类块（B1 题两者并存，只删一个另一个就会占位 A）：
+1. **末尾带分值标记**：`(1分)`、`（2 分）`、`(共3分)`（括号与数字间允许有「共」等少量字符）；
+2. **以题号开头**：`78.` —— 用 `(?!\d)` 排除 `1.5倍`。
 
 ## 故障排查
 
@@ -481,6 +501,8 @@ python scripts/answer.py submit            # 点「交卷」并在弹窗里点�
 | `Not on a quiz page` 报错 | 当前不是答题页（目录/书签/文章页）。进到具体题目再作答；`inspect` 里看 `is_quiz_page` 确认 |
 | 选项识别不全 / 多出计时器项 | `locate_options` 已过滤 `HH:MM:SS` 与 `n/n` 进度，并按题号剔除题干、按左对齐列剔离群块。若仍异常，`inspect` 看 `screen_text` 里是否有**带中文单位**的计时器（如 `05天23:17:22`） |
 | **选项整体错位一位**（A 是计时器、B 是题干） | 典型症状：计时器未被过滤 → 抢占 A，题干被挤到 B，真实选项顺延、末位丢失。已修（`_looks_like_timer` + 题号识别 + 列过滤），若复现请把 `inspect` 的 `screen_text` 与 `options` 原文贴出 |
+| **B1/B2 型题点了没反应** | 该题型「选项文字在上、按钮在下」。必须走控件树 `locate_choice_buttons`（`choice_gv` 里的 RadioButton）。看 `inspect` 的 `options_source` 是否为 `tree`；若是 `ocr` 且 y 坐标在上半屏，说明控件树没命中 |
+| B1 题 A 项是「(78-80)共用备选答案」 | 分组标题被当成选项。`find_stem_blocks` 已支持 `(共3分)` 形式；若复现贴 `screen_text` |
 | 判断题定位错 | `inspect` 看 judge_icons；颜色失败时加 `--flip` 或 `--type judge` |
 | OCR 空 / 画面全黑 | app 开了防截屏（FLAG_SECURE）。已自动转 Windows 截图；若仍黑，检查 MuMu 窗口是否被最小化/遮挡。`inspect` 看 `capture` 字段 |
 | `capture: windows` 时坐标偏 | MuMu 窗口被移动/遮挡或缩放异常；把窗口置于前台、固定大小后重试 |
