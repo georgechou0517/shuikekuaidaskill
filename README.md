@@ -281,4 +281,26 @@ shuikekuaida-skill/
 
 ---
 
+## 打包分发（给 SkillHub 等平台）
+
+用官方 `package_skill.py` 打包，**打包前把这两样移出去**（脚本不读 `.gitignore`，会一并打进去）：
+
+```bash
+# 1. 移出 .git 与本机路径缓存
+mv .git /tmp/ && mv mumu_install_path.txt /tmp/
+# 2. 打包
+python <skill-creator>/scripts/package_skill.py <本目录>
+# 3. 移回
+mv /tmp/.git . && mv /tmp/mumu_install_path.txt .
+```
+
+理由：
+
+- `.git` 是仓库元数据，包里不该有。
+- `mumu_install_path.txt` 记录的是**本机 MuMu 安装路径**（如 `E:\MuMuPlayer`），打进去既泄露本机信息，别人装了还会读到无效缓存（代码会重新探测，不至于报错，但没必要）。
+
+正常产物应为 **14 个文件**：`.gitattributes`、`.gitignore`、`CHANGELOG.md`、`LICENSE`、`README.md`、`SKILL.md`、`platforms/_template.md`、`platforms/人卫.md`、`references/question_types.md`、`scripts/` 下 5 个 `.py`。
+
+---
+
 作者：GeorgeChou · 版本 v26.12.2
