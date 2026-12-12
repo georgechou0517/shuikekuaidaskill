@@ -6,6 +6,8 @@
 
 > **默认只答题，不交卷。** 答完停在最后一题，交不交由你决定。
 
+> 版本与改动记录见 → [CHANGELOG.md](CHANGELOG.md)（README 只做索引，不写日志）
+
 ---
 
 ## 一、它到底能做什么
@@ -193,10 +195,14 @@ E:\MuMuPlayer
 shuikekuaida-skill/
 ├── SKILL.md                  ← AI 读的说明书（不用你管）
 ├── README.md                 ← 就是你正在看的这份
+├── CHANGELOG.md              ← 更新日志（版本历史都在这儿）
 ├── LICENSE                   ← MIT 开源许可证
 ├── mumu_install_path.txt     ← MuMu 安装路径（自动生成）
 ├── references/
 │   └── question_types.md     ← 题型说明
+├── platforms/                ← 各答题 App 的经验积累（AI 自己写）
+│   ├── _template.md          ←  空白模板
+│   └── 人卫.md               ←  人卫平台实测经验
 └── scripts/
     ├── preflight.py          ← 环境自检
     ├── answer.py             ← 单题作答 / 批量作答
@@ -207,9 +213,16 @@ shuikekuaida-skill/
 
 > 请**不要**往 `scripts/` 里加自己的脚本 —— 自检会检测到并拦下来。缺什么能力就直接说，让工具升级。
 
----
+## 八、它会自己攒经验
 
-## 八、许可证
+第一次在某个答题 App 上使用时，它会记下这个 App 的布局规律（选项按钮在哪个控件、哪种题型要点哪儿、有哪些坑），存成 `platforms/<平台名>.md`。
+
+下次再遇到同一个 App，直接照经验走，不用重新试探 —— 点击失误会明显减少。
+
+- 认不出是什么 App 时，它会**问你**，不会瞎猜（猜错比不问更糟）。
+- 这些文件你可以直接打开看、手动补充或修正。写错了删掉也行。
+
+## 九、许可证
 
 本项目采用 **MIT License**。
 

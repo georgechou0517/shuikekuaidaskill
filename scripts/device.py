@@ -321,6 +321,32 @@ def row_is_selected(img, y: int, x_end: int = 200, r: int = 26,
     return int(((b - rr) > 40).sum()) > min_blue
 
 
+# Known packages -> platform short name used for platform memory files.
+# Only exact hits count; anything unknown must be confirmed with the user.
+KNOWN_PACKAGES = {
+    'com.pmph.irenwei': '人卫',
+}
+
+
+def detect_platform(d: u2.Device) -> dict:
+    """Identify the foreground app so platform-specific experience can be reused.
+
+    Returns {'package', 'platform', 'confidence'}. `confidence` is 'high' only
+    when the package is explicitly known; otherwise the caller MUST ask the user
+    rather than guessing — a wrong platform means the wrong layout rules.
+    """
+    pkg = ''
+    try:
+        pkg = (d.app_current() or {}).get('package', '') or ''
+    except Exception:
+        pass
+    if not pkg:
+        return {'package': '', 'platform': None, 'confidence': 'none'}
+    if pkg in KNOWN_PACKAGES:
+        return {'package': pkg, 'platform': KNOWN_PACKAGES[pkg], 'confidence': 'high'}
+    return {'package': pkg, 'platform': None, 'confidence': 'unknown'}
+
+
 def click_button(d: u2.Device, keywords) -> dict:
     """Tap a footer button via the accessibility tree (exact bounds, no OCR).
 

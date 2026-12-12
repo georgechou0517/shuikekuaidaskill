@@ -146,6 +146,7 @@ def cmd_inspect(args):
         'serial': serial,
         'mumu_root': root,
         'capture': dev.LAST_CAPTURE_MODE,
+        'platform': dev.detect_platform(d),
         'progress_from_tree': dev.read_progress(d),
         'is_quiz_page': quiz,
         'hint': None if quiz else 'NOT a quiz page: options hidden. Open a question first.',
