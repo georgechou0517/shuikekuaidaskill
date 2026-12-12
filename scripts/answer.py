@@ -18,6 +18,7 @@ Usage:
 """
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -195,6 +196,150 @@ def question_state(d, img=None, blocks=None):
     cells = detect.locate_options(img, expected_count=6, blocks=blocks)
     sel = [c['letter'] for c in cells if dev.row_is_selected(img, c['y'])]
     return bool(sel), sel, 'pixel-ocr'
+
+
+def _median(vals):
+    v = sorted(vals)
+    if not v:
+        return 0
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def cmd_calibrate(args):
+    """Check that screen -> emulator -> screenshot mapping really lands where
+    the control tree says it does.
+
+    Motivated by non-16:9 monitors and portrait apps, where the Android surface
+    is letterboxed and a wrong crop shifts every coordinate. Verification is
+    empirical: match OCR text boxes against control-tree bounds and report the
+    median offset. Reports only — never clicks, never moves windows.
+    """
+    root, serial, d = get_device(args.vmindex)
+    scr = dev.screen_info()
+    win = dev.window_state(d)
+    dev_w, dev_h = dev._device_size(d)
+    img = screenshot(d)
+    cap = dev.LAST_CAPTURE_MODE
+
+    import numpy as np
+    import xml.etree.ElementTree as ET
+    box = None
+    if cap == 'windows':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            from PIL import ImageGrab
+            u32 = ctypes.windll.user32
+            hwnd = win.get('hwnd')
+            rc = wintypes.RECT()
+            u32.GetClientRect(hwnd, ctypes.byref(rc))
+            base = wintypes.POINT(0, 0)
+            u32.ClientToScreen(hwnd, ctypes.byref(base))
+            raw = ImageGrab.grab(
+                bbox=(base.x, base.y, base.x + rc.right, base.y + rc.bottom),
+                all_screens=True).convert('RGB')
+            box = list(dev._surface_box(np.asarray(raw)))
+        except Exception:
+            box = None
+
+    # --- empirical check: OCR text centres vs control-tree centres -------------
+    blocks = detect._ocr(img)
+    tree = {}
+    tree_err = None
+    try:
+        troot = ET.fromstring(d.dump_hierarchy())
+        for n in troot.iter('node'):
+            t = (n.get('text', '') or '').strip()
+            if not t or len(t) > 10:
+                continue
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', ''))
+            if not m:
+                continue
+            x0, y0, x1, y1 = map(int, m.groups())
+            tree.setdefault(t, ((x0 + x1) // 2, (y0 + y1) // 2))
+    except Exception as e:                       # surfaced, not swallowed
+        tree_err = f'{type(e).__name__}: {e}'
+
+    dxs, dys, pairs = [], [], []
+    for b in blocks:
+        t = b['text'].strip()
+        if t not in tree:
+            continue
+        oc = ((b['x0'] + b['x1']) / 2, (b['y0'] + b['y1']) / 2)
+        tc = tree[t]
+        dx, dy = abs(oc[0] - tc[0]), abs(oc[1] - tc[1])
+        dxs.append(dx)
+        dys.append(dy)
+        pairs.append({'text': t, 'tree': [tc[0], tc[1]],
+                      'ocr': [round(oc[0]), round(oc[1])],
+                      'dx': round(dx), 'dy': round(dy)})
+
+    ok = None
+    if len(pairs) >= 3:
+        ok = _median(dxs) <= args.tol and _median(dys) <= args.tol
+
+    # --- advice ---------------------------------------------------------------
+    is_16_9 = abs(scr['ratio'] - 16 / 9) < 0.02
+    portrait_app = dev_h > dev_w
+    advice = []
+    if not is_16_9:
+        advice.append(
+            '屏幕 {0}x{1}（比例 {2}）不是 16:9，安卓画面必然带 letterbox，'
+            '偏移风险更高。建议临时把显示分辨率调成 16:9；若不方便，'
+            '请以本命令的 check 结果为准，并核对选项坐标是否落在圆圈上。'.format(
+                scr['w'], scr['h'], scr['ratio']))
+    if win.get('hwnd') and not win.get('fullscreen'):
+        advice.append(
+            '当前不是 F11 全屏（窗口仍带标题栏/边框{0}）。'
+            '为保证点击精确，请按 F11 进入全屏——实测本机最大化会宽出 8px 导致画面被裁，'
+            'F11 才恰好等于屏幕。'.format(
+                '，且已超出屏幕' if win.get('oversize') else ''))
+    if portrait_app and is_16_9:
+        advice.append(
+            '当前 App 是竖屏（{0}x{1}），在 16:9 横屏里画面只占约 {2}px 宽、需放大 1.78x，'
+            '清晰度偏低。建议安装《屏幕方向管理器》（北京快乐点屏科技有限公司），'
+            '开启「横逆」模式后重新打开该 App，可把 App 强制横屏、画面更大更准。'
+            '（仅为建议，不强制；不装也能用，只是 OCR 容错略低）'.format(
+                dev_w, dev_h, int(1080 * dev_w / dev_h)))
+    if win.get('hwnd'):
+        if win.get('minimised'):
+            advice.append('MuMu 已最小化：请恢复窗口并按 F11 全屏。')
+        if win.get('oversize'):
+            advice.append('MuMu 窗口超出屏幕，截图会被裁：请按 F11 全屏，或调整分辨率。')
+        if not win.get('on_top'):
+            advice.append('MuMu 没有显示在最前面：请手动把它切到最前。'
+                          '本工具不会抢焦点，以免打断你正在玩的全屏游戏。')
+    if cap == 'adb':
+        advice.append('当前走 adb 截图（App 未防截屏），坐标天然精确，无需校准。')
+    if ok is False:
+        advice.append('校验未通过：OCR 文字位置与控件树偏差偏大。请先按上面建议调整窗口，'
+                      '再运行一次 calibrate；若仍不过，把 check.pairs 贴出来分析。')
+
+    print(json.dumps({
+        'screen': scr,
+        'android': {'size': [dev_w, dev_h],
+                    'orientation': 'portrait' if portrait_app else 'landscape'},
+        'window': win,
+        'capture': cap,
+        'surface_box': box,
+        'fit': {
+            'fills_screen': win.get('exact_screen'),
+            'scale_x': round(box[2] - box[0], 1) and round(dev_w / (box[2] - box[0]), 3)
+            if box else None,
+            'scale_y': round(dev_h / (box[3] - box[1]), 3) if box else None,
+        },
+        'check': {
+            'samples': len(pairs),
+            'median_dx': _median(dxs),
+            'median_dy': _median(dys),
+            'tolerance': args.tol,
+            'ok': ok,
+            'tree_error': tree_err,
+            'pairs': pairs[:12],
+        },
+        'advice': advice,
+    }, ensure_ascii=False, indent=2))
 
 
 def cmd_scan(args):
@@ -392,6 +537,13 @@ def main():
     bat.add_argument('--submit', action='store_true',
                      help='submit after the last question (only when user opted in)')
     bat.set_defaults(func=cmd_batch)
+
+    cal = sub.add_parser('calibrate',
+                         help='verify that clicks land where the control tree '
+                              'says (report only, non-16:9 / portrait setups)')
+    cal.add_argument('--tol', type=float, default=8,
+                     help='max median offset in px to count as accurate')
+    cal.set_defaults(func=cmd_calibrate)
 
     sc = sub.add_parser('scan',
                         help='walk the paper, stop at the first BLANK question '

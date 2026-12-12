@@ -299,8 +299,8 @@ def grab_windows(d: u2.Device):
     u32 = ctypes.windll.user32
     if u32.IsIconic(hwnd):
         raise RuntimeError(
-            'MuMu 窗口已最小化，无法截图。请恢复窗口——推荐「最大化」，'
-            '不要最小化，也不必用 F11 全屏。')
+            'MuMu 窗口已最小化，无法截图。请恢复窗口后按 F11 进入全屏'
+            '（F11 全屏时画面与屏幕 1:1，点击最准）。')
 
     wr = wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(wr))
@@ -320,9 +320,8 @@ def grab_windows(d: u2.Device):
     if base.x < -3 or base.y < -3 or base.x + w > sw + 3 or base.y + h > sh + 3:
         raise RuntimeError(
             'MuMu 的窗口超出了屏幕范围（{0}x{1} 窗口 @ ({2},{3})，屏幕 {4}x{5}）。'
-            '这样截图会被屏幕边界裁掉、坐标也会偏，因此已停止。\n'
-            '请改用「最大化窗口」，或让窗口完整落在屏幕内再试。'
-            '（注：若全屏后尺寸刚好等于屏幕，是没问题的。）'.format(
+            '截图会被屏幕边界裁掉、坐标也会偏，因此已停止。\n'
+            '请按 F11 进入全屏——实测 F11 的 client 恰好等于屏幕，最大化反而会宽出几像素。'.format(
                 w, h, base.x, base.y, sw, sh))
 
     # 1) PrintWindow — free of overlap, but MuMu paints via Qt/GPU and usually
@@ -568,6 +567,55 @@ def detect_platform(d: u2.Device) -> dict:
     if pkg in KNOWN_PACKAGES:
         return {'package': pkg, 'platform': KNOWN_PACKAGES[pkg], 'confidence': 'high'}
     return {'package': pkg, 'platform': None, 'confidence': 'unknown'}
+
+
+def screen_info() -> dict:
+    """Primary screen metrics, used to reason about aspect ratio."""
+    import ctypes
+    u32 = ctypes.windll.user32
+    w, h = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    return {'w': w, 'h': h, 'ratio': round(w / h, 4) if h else 0}
+
+
+def window_state(d: u2.Device) -> dict:
+    """Geometry and z-order facts about the emulator window.
+
+    `on_top` means every sampled point of the client rect belongs to MuMu — i.e.
+    nothing covers it. Focus is never taken by this module; if this is False the
+    caller must ask the user to bring the window forward.
+    """
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    hwnd = _find_mumu_hwnd()
+    if not hwnd:
+        return {'hwnd': None}
+    rc = wintypes.RECT()
+    u32.GetClientRect(hwnd, ctypes.byref(rc))
+    base = wintypes.POINT(0, 0)
+    u32.ClientToScreen(hwnd, ctypes.byref(base))
+    sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    w, h = rc.right, rc.bottom
+    oversize = (base.x < -3 or base.y < -3
+                or base.x + w > sw + 3 or base.y + h > sh + 3)
+    style = u32.GetWindowLongW(hwnd, -16)   # GWL_STYLE
+    has_caption = bool(style & 0x00C00000)  # WS_CAPTION
+    is_max = bool(style & 0x01000000)       # WS_MAXIMIZE
+    return {
+        'hwnd': hwnd,
+        'client': [w, h],
+        'origin': [base.x, base.y],
+        'minimised': bool(u32.IsIconic(hwnd)),
+        'oversize': oversize,
+        'exact_screen': (not oversize and base.x >= 0 and base.y >= 0
+                         and w == sw and h == sh),
+        # True fullscreen drops the caption/frame; a maximised window keeps them
+        # and on some setups (this machine) ends up 8px wider than the screen.
+        'fullscreen': (not has_caption) and (not is_max),
+        'maximised': is_max,
+        'on_top': _client_visible_on_screen(u32, hwnd, w, h),
+        'foreground': u32.GetForegroundWindow() == hwnd,
+    }
 
 
 def click_button(d: u2.Device, keywords) -> dict:
