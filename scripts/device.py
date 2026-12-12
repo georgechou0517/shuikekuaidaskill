@@ -11,6 +11,18 @@ import io
 from pathlib import Path
 
 if sys.platform == 'win32':
+    # DPI awareness must be declared before any metrics/window call: an
+    # unaware process gets virtualised coordinates, so on a scaled or
+    # secondary monitor ClientToScreen and the screenshot disagree and every
+    # tap drifts. Per-monitor v2, falling back to system-aware.
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace', line_buffering=True)
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace', line_buffering=True)
 
@@ -229,21 +241,23 @@ def _client_visible_on_screen(u32, hwnd, w, h, need=1.0) -> bool:
 
     Samples points inside the client rect and asks which window is on top there.
     Any point owned by another window means the rect is (partly) covered, so a
-    screen grab would mix that window's pixels into the frame. Off-screen points
-    are skipped rather than counted as misses.
+    screen grab would mix that window's pixels into the frame. Points outside the
+    emulator's own monitor are skipped rather than counted as misses.
     """
     import ctypes
     from ctypes import wintypes
     GA_ROOT = 2
     root = u32.GetAncestor(hwnd, GA_ROOT)
-    sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    mon = monitor_of(hwnd)
+    ml, mt = mon.get('left', 0), mon.get('top', 0)
+    mw, mh = mon.get('w') or 1920, mon.get('h') or 1080
     base = wintypes.POINT(0, 0)
     u32.ClientToScreen(hwnd, ctypes.byref(base))
     hits = total = 0
     for fx in (0.05, 0.25, 0.5, 0.75, 0.95):
         for fy in (0.05, 0.25, 0.5, 0.75, 0.95):
             px, py = int(base.x + w * fx), int(base.y + h * fy)
-            if not (0 <= px < sw and 0 <= py < sh):
+            if not (ml <= px < ml + mw and mt <= py < mt + mh):
                 continue
             top = u32.WindowFromPoint(wintypes.POINT(px, py))
             total += 1
@@ -267,6 +281,12 @@ def _fullscreen_app_active() -> bool:
     except Exception:
         return False
     return hr == 0 and state.value in (2, 3)
+
+
+# HWNDs whose window cannot be captured by PrintWindow (MuMu paints via Qt/GPU
+# and returns black). Remembered per process so the long-running live.py does
+# not pay a wasted capture attempt on every question.
+_PRINTWINDOW_DEAD = set()
 
 
 def grab_windows(d: u2.Device):
@@ -313,35 +333,42 @@ def grab_windows(d: u2.Device):
     base = wintypes.POINT(0, 0)
     u32.ClientToScreen(hwnd, ctypes.byref(base))
 
-    # A window larger than the screen cannot be captured in full — the grab gets
-    # clipped and every coordinate drifts. Seen with some full-screen modes;
-    # note a plain F11 that fills the screen exactly is fine (1:1, measured).
-    sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
-    if base.x < -3 or base.y < -3 or base.x + w > sw + 3 or base.y + h > sh + 3:
+    # A window larger than its monitor cannot be captured in full — the grab gets
+    # clipped and every coordinate drifts. Measured on the emulator's own display
+    # (multi-monitor safe); a plain F11 that fills that display exactly is fine.
+    mon = monitor_of(hwnd)
+    ml, mt = mon.get('left', 0), mon.get('top', 0)
+    mw = mon.get('w') or u32.GetSystemMetrics(0)
+    mh = mon.get('h') or u32.GetSystemMetrics(1)
+    if (base.x < ml - 3 or base.y < mt - 3
+            or base.x + w > ml + mw + 3 or base.y + h > mt + mh + 3):
         raise RuntimeError(
-            'MuMu 的窗口超出了屏幕范围（{0}x{1} 窗口 @ ({2},{3})，屏幕 {4}x{5}）。'
+            'MuMu 的窗口超出了所在屏幕范围（{0}x{1} 窗口 @ ({2},{3})，该屏 {4}x{5}）。'
             '截图会被屏幕边界裁掉、坐标也会偏，因此已停止。\n'
             '请按 F11 进入全屏——实测 F11 的 client 恰好等于屏幕，最大化反而会宽出几像素。'.format(
-                w, h, base.x, base.y, sw, sh))
+                w, h, base.x, base.y, mw, mh))
 
     # 1) PrintWindow — free of overlap, but MuMu paints via Qt/GPU and usually
     #    returns black, so the frame is validated before being trusted.
     shot = None
-    try:
-        cand = ImageGrab.grab(window=hwnd).convert('RGB')
-        if _looks_like_ui(cand):
-            win_w = max(wr.right - wr.left, 1)
-            win_h = max(wr.bottom - wr.top, 1)
-            sx, sy = cand.width / win_w, cand.height / win_h
-            try:
-                shot = cand.crop((int((base.x - wr.left) * sx),
-                                  int((base.y - wr.top) * sy),
-                                  int((base.x - wr.left + w) * sx),
-                                  int((base.y - wr.top + h) * sy)))
-            except Exception:
-                shot = cand
-    except Exception:
-        shot = None
+    if hwnd not in _PRINTWINDOW_DEAD:
+        try:
+            cand = ImageGrab.grab(window=hwnd).convert('RGB')
+            if _looks_like_ui(cand):
+                win_w = max(wr.right - wr.left, 1)
+                win_h = max(wr.bottom - wr.top, 1)
+                sx, sy = cand.width / win_w, cand.height / win_h
+                try:
+                    shot = cand.crop((int((base.x - wr.left) * sx),
+                                      int((base.y - wr.top) * sy),
+                                      int((base.x - wr.left + w) * sx),
+                                      int((base.y - wr.top + h) * sy)))
+                except Exception:
+                    shot = cand
+            else:
+                _PRINTWINDOW_DEAD.add(hwnd)
+        except Exception:
+            _PRINTWINDOW_DEAD.add(hwnd)
 
     # 2) Screen grab of the client rect — only with proof that the whole rect
     #    shows the emulator. FOCUS IS NEVER STOLEN: bringing MuMu to the front
@@ -520,7 +547,7 @@ def locate_choice_buttons(d: u2.Device) -> list:
     return []
 
 
-def row_is_selected(img, y: int, x_end: int = 200, r: int = 26,
+def row_is_selected(img, y: int, x_hint=None, r: int = 26,
                     min_blue: int = 200) -> bool:
     """Whether the option row at height `y` shows the selected (blue) marker.
 
@@ -529,8 +556,13 @@ def row_is_selected(img, y: int, x_end: int = 200, r: int = 26,
     successful one. The app fills the circle blue when chosen — measured on a
     real screen: unselected mean RGB ≈ (238,238,238) with 0% blue pixels,
     selected ≈ (136,196,240) with 66% blue.
+
+    `x_hint` is the option's own x. It matters: B1-type buttons sit at
+    x=142..1074, so a fixed right edge of 200 would only ever cover the first
+    one and report the rest as unselected.
     """
     import numpy as np
+    x_end = (int(x_hint) + 40) if x_hint is not None else 200
     box = (0, max(y - r, 0), max(x_end, 1), y + r)
     try:
         crop = np.array(img.crop(box).convert('RGB'))
@@ -569,15 +601,47 @@ def detect_platform(d: u2.Device) -> dict:
     return {'package': pkg, 'platform': None, 'confidence': 'unknown'}
 
 
-def screen_info() -> dict:
-    """Primary screen metrics, used to reason about aspect ratio."""
+def monitor_of(hwnd) -> dict:
+    """Bounds of the display the window sits on.
+
+    `GetSystemMetrics` only describes the *primary* monitor, so on a multi-screen
+    setup it reports the wrong size/aspect and the letterbox maths goes wrong.
+    """
     import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    MONITOR_DEFAULTTONEAREST = 2
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [('cbSize', wintypes.DWORD), ('rcMonitor', wintypes.RECT),
+                    ('rcWork', wintypes.RECT), ('dwFlags', wintypes.DWORD)]
+
+    hmon = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return {}
+    r = mi.rcMonitor
+    w, h = r.right - r.left, r.bottom - r.top
+    return {'left': r.left, 'top': r.top, 'w': w, 'h': h,
+            'ratio': round(w / h, 4) if h else 0}
+
+
+def screen_info(hwnd=None) -> dict:
+    """Metrics of the display holding the emulator (falls back to primary)."""
+    import ctypes
+    if hwnd:
+        m = monitor_of(hwnd)
+        if m:
+            return {'w': m['w'], 'h': m['h'], 'ratio': m['ratio'],
+                    'origin': [m['left'], m['top']], 'monitor': True}
     u32 = ctypes.windll.user32
     w, h = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
-    return {'w': w, 'h': h, 'ratio': round(w / h, 4) if h else 0}
+    return {'w': w, 'h': h, 'ratio': round(w / h, 4) if h else 0,
+            'origin': [0, 0], 'monitor': False}
 
 
-def window_state(d: u2.Device) -> dict:
+def window_state() -> dict:
     """Geometry and z-order facts about the emulator window.
 
     `on_top` means every sampled point of the client rect belongs to MuMu — i.e.
@@ -594,10 +658,14 @@ def window_state(d: u2.Device) -> dict:
     u32.GetClientRect(hwnd, ctypes.byref(rc))
     base = wintypes.POINT(0, 0)
     u32.ClientToScreen(hwnd, ctypes.byref(base))
-    sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    mon = monitor_of(hwnd)
+    mw, mh = mon.get('w', 0), mon.get('h', 0)
+    if not mw or not mh:                       # no monitor info: fall back
+        mw, mh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    ml, mt = mon.get('left', 0), mon.get('top', 0)
     w, h = rc.right, rc.bottom
-    oversize = (base.x < -3 or base.y < -3
-                or base.x + w > sw + 3 or base.y + h > sh + 3)
+    oversize = (base.x < ml - 3 or base.y < mt - 3
+                or base.x + w > ml + mw + 3 or base.y + h > mt + mh + 3)
     style = u32.GetWindowLongW(hwnd, -16)   # GWL_STYLE
     has_caption = bool(style & 0x00C00000)  # WS_CAPTION
     is_max = bool(style & 0x01000000)       # WS_MAXIMIZE
@@ -607,8 +675,8 @@ def window_state(d: u2.Device) -> dict:
         'origin': [base.x, base.y],
         'minimised': bool(u32.IsIconic(hwnd)),
         'oversize': oversize,
-        'exact_screen': (not oversize and base.x >= 0 and base.y >= 0
-                         and w == sw and h == sh),
+        'exact_screen': (not oversize and base.x == ml and base.y == mt
+                         and w == mw and h == mh),
         # True fullscreen drops the caption/frame; a maximised window keeps them
         # and on some setups (this machine) ends up 8px wider than the screen.
         'fullscreen': (not has_caption) and (not is_max),

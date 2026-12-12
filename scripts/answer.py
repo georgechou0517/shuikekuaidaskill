@@ -85,7 +85,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
         else:
             shot = screenshot(d)
             missed = [L for L in letters
-                      if not dev.row_is_selected(shot, by_letter[L]['y'])]
+                      if not dev.row_is_selected(shot, by_letter[L]['y'], by_letter[L]['x'])]
         if missed:
             for L in missed:
                 b = by_letter[L]
@@ -93,7 +93,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
                 time.sleep(0.3)
             shot = screenshot(d)
             still = [L for L in letters
-                     if not dev.row_is_selected(shot, by_letter[L]['y'])]
+                     if not dev.row_is_selected(shot, by_letter[L]['y'], by_letter[L]['x'])]
             tapped.append({'retried': missed, 'still_unselected': still})
         return {'cells': cells, 'tapped': tapped, 'source': 'tree'}
     if not ocr_cells:
@@ -113,13 +113,13 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
     # otherwise a swallowed tap is indistinguishable from success (this is how
     # an A3-type question ended up with nothing selected).
     check = screenshot(d)
-    missed = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'])]
+    missed = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
     if missed:
         for L in missed:
             d.click(by_letter[L]['circle_x'], by_letter[L]['y'])
             time.sleep(0.3)
         check = screenshot(d)
-        still = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'])]
+        still = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
         tapped.append({'retried': missed, 'still_unselected': still})
     return {'cells': ocr_cells, 'tapped': tapped, 'source': 'ocr'}
 
@@ -188,13 +188,13 @@ def question_state(d, img=None, blocks=None):
     if buttons:
         if img is None:
             img = screenshot(d)
-        sel = [b['letter'] for b in buttons if dev.row_is_selected(img, b['y'])]
+        sel = [b['letter'] for b in buttons if dev.row_is_selected(img, b['y'], b['x'])]
         return bool(sel), sel, 'pixel'
     # No usable widgets: fall back to OCR cells and test their rows.
     if img is None:
         img = screenshot(d)
     cells = detect.locate_options(img, expected_count=6, blocks=blocks)
-    sel = [c['letter'] for c in cells if dev.row_is_selected(img, c['y'])]
+    sel = [c['letter'] for c in cells if dev.row_is_selected(img, c['y'], c['circle_x'])]
     return bool(sel), sel, 'pixel-ocr'
 
 
@@ -216,8 +216,8 @@ def cmd_calibrate(args):
     median offset. Reports only — never clicks, never moves windows.
     """
     root, serial, d = get_device(args.vmindex)
-    scr = dev.screen_info()
-    win = dev.window_state(d)
+    win = dev.window_state()
+    scr = dev.screen_info(win.get('hwnd'))
     dev_w, dev_h = dev._device_size(d)
     img = screenshot(d)
     cap = dev.LAST_CAPTURE_MODE
@@ -316,6 +316,13 @@ def cmd_calibrate(args):
         advice.append('校验未通过：OCR 文字位置与控件树偏差偏大。请先按上面建议调整窗口，'
                       '再运行一次 calibrate；若仍不过，把 check.pairs 贴出来分析。')
 
+    fit = {'fills_screen': win.get('exact_screen'), 'scale_x': None, 'scale_y': None}
+    if box:
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        if bw > 0 and bh > 0:
+            fit['scale_x'] = round(dev_w / bw, 3)
+            fit['scale_y'] = round(dev_h / bh, 3)
+
     print(json.dumps({
         'screen': scr,
         'android': {'size': [dev_w, dev_h],
@@ -323,12 +330,7 @@ def cmd_calibrate(args):
         'window': win,
         'capture': cap,
         'surface_box': box,
-        'fit': {
-            'fills_screen': win.get('exact_screen'),
-            'scale_x': round(box[2] - box[0], 1) and round(dev_w / (box[2] - box[0]), 3)
-            if box else None,
-            'scale_y': round(dev_h / (box[3] - box[1]), 3) if box else None,
-        },
+        'fit': fit,
         'check': {
             'samples': len(pairs),
             'median_dx': _median(dxs),
@@ -408,11 +410,14 @@ def cmd_scan(args):
         if not newp or newp[0] == page:
             break
         page = newp[0]
+    note = ('stopped at --limit {0}: range beyond it was NOT checked'.format(limit)
+            if scanned >= limit else
+            'no blank question found in the scanned range')
     print(json.dumps({
         'found_unanswered': False,
         'scanned': scanned,
         'progress': dev.read_progress(d),
-        'note': 'no blank question found in the scanned range',
+        'note': note,
     }, ensure_ascii=False, indent=2))
 
 

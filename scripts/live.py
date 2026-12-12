@@ -130,7 +130,7 @@ def apply(d, answer: str) -> dict:
             else:
                 shot = screenshot(d)
                 missed = [L for L in act['letters']
-                          if not dev.row_is_selected(shot, by_letter[L]['y'])]
+                          if not dev.row_is_selected(shot, by_letter[L]['y'], by_letter[L]['x'])]
             for L in missed:
                 b = by_letter[L]
                 d.click(b['x'], b['y'])
@@ -138,7 +138,7 @@ def apply(d, answer: str) -> dict:
             if missed:
                 shot = screenshot(d)
                 still = [L for L in act['letters']
-                         if not dev.row_is_selected(shot, by_letter[L]['y'])]
+                         if not dev.row_is_selected(shot, by_letter[L]['y'], by_letter[L]['x'])]
                 tapped.append({'retried': missed, 'still_unselected': still})
         else:
             cells = detect.locate_options(img, expected_count=6, blocks=blocks)
@@ -155,14 +155,14 @@ def apply(d, answer: str) -> dict:
             # and retry once, else a swallowed tap silently leaves it unselected.
             check = screenshot(d)
             missed = [L for L in act['letters']
-                      if not dev.row_is_selected(check, by_letter[L]['y'])]
+                      if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
             if missed:
                 for L in missed:
                     d.click(by_letter[L]['circle_x'], by_letter[L]['y'])
                     time.sleep(0.3)
                 check = screenshot(d)
                 still = [L for L in act['letters']
-                         if not dev.row_is_selected(check, by_letter[L]['y'])]
+                         if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
                 tapped.append({'retried': missed, 'still_unselected': still})
 
     time.sleep(0.3)

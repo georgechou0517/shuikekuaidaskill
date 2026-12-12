@@ -571,6 +571,13 @@ python scripts/answer.py submit            # 点「交卷」并在弹窗里点�
 
 > 注意：`_surface_box` 早期版本只按「左边界突变」找标签栏，遇到 **F11 沉浸式（无标签栏）** 会返回整个 client，把 656px×2 黑边留在图里、坐标被压扁到 1/3。竖屏场景务必确认 `inspect` 的选项坐标落在圆圈上。
 
+### 多显示器与 DPI 缩放
+
+- **只看 MuMu 所在的那块屏。** `GetSystemMetrics` 返回的是主屏，副屏上跑模拟器会误判比例与超屏。代码用 `monitor_of(hwnd)`（`MonitorFromWindow` + `GetMonitorInfoW`）取该窗口所在显示器，`screen_info(hwnd)` 的 `monitor: true` 表示已按所在屏计算。
+- **进程声明 per-monitor DPI 感知。** 未声明时 Windows 会虚拟化坐标，缩放屏上一次点击就可能偏几十像素。`device.py` 在导入时调用 `SetProcessDpiAwareness(2)`（失败回退 `SetProcessDPIAware`）。
+- 判断屏幕是否 16:9 **必须针对 MuMu 所在屏**，不要用主屏比例下结论——主屏 16:9、副屏 16:10 很常见。
+- 校准：`calibrate` 输出的 `screen.monitor` 与 `window.oversize/exact_screen` 都已按所在屏计算；换屏后应重跑一次。
+
 ### 三条硬约束（不可违反）
 
 - **绝不抢焦点。** 代码里不存在 `SetForegroundWindow` / `ShowWindow` / `BringWindowToTop`。把 MuMu 拽到前台会打断用户正在做的事（尤其是**无边框全屏游戏**），与本工具的设计初衷相悖。宁可报错，也不抢焦点。

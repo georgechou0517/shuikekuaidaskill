@@ -182,13 +182,6 @@ def find_stem_blocks(blocks: list) -> list:
     return drop
 
 
-def find_stem(blocks: list):
-    """The single most likely stem (widest match) — kept for callers that need
-    one block; locate_options drops every match via find_stem_blocks."""
-    cands = find_stem_blocks(blocks)
-    return max(cands, key=lambda b: b['width']) if cands else None
-
-
 def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = None) -> list:
     """2D cluster option cells; row-major numbering A,B,C..."""
     if blocks is None:
