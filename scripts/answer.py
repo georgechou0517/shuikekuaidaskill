@@ -170,16 +170,20 @@ def cmd_inspect(args):
 def question_state(d, img=None, blocks=None):
     """Whether the question on screen already has an option chosen.
 
-    Returns (answered, selected_letters, via). Checks the control tree first:
-    radios carry a real `checkable`/`checked` pair, so `checked` is
-    authoritative. Full-width FrameLayout rows (A1/A3-type) are clickable but
-    have no `checkable`, and their `checked` stays False forever — for those
-    fall back to the pixel test on the option row.
+    The control tree is authoritative whenever it carries a usable selection
+    flag, so it is checked first — pixels are the last resort, not the default:
+      1. `checkable` + `checked`  (radios, e.g. B1-type)      -> read `checked`
+      2. `selected`               (some apps use this)        -> read `selected`
+      3. pixels on the option row (full-width FrameLayout, e.g. A1/A3-type —
+         their `checked`/`selected` stay False even when visibly chosen)
     """
     buttons = dev.locate_choice_buttons(d)
     if buttons and any(b.get('checkable') for b in buttons):
         sel = [b['letter'] for b in buttons if b['checked']]
         return bool(sel), sel, 'checked'
+    if buttons and any(b.get('selected') for b in buttons):
+        sel = [b['letter'] for b in buttons if b['selected']]
+        return bool(sel), sel, 'selected'
     if buttons:
         if img is None:
             img = screenshot(d)

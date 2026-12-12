@@ -287,6 +287,7 @@ def locate_choice_buttons(d: u2.Device) -> list:
                 'bounds': (x0, y0, x1, y1),
                 'checkable': n.get('checkable') == 'true',
                 'checked': n.get('checked') == 'true',
+                'selected': n.get('selected') == 'true',
                 'enabled': n.get('enabled') != 'false'}
 
     # --- Layout 1: checkable radios -------------------------------------------------
