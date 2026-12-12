@@ -373,11 +373,20 @@ def grab_windows(d: u2.Device):
 def _surface_box(a):
     """Locate the Android surface inside a window capture.
 
-    MuMu's client area is a tab bar on top plus the Android surface, which is
-    letterboxed. The tab bar spans the full client width, while the surface
-    starts after a left gutter — so the first row whose leftmost non-black pixel
-    jumps right marks the top of the surface. Using this instead of a fixed
-    guess keeps cropping correct across window sizes.
+    MuMu's client area is the Android surface, optionally preceded by its own tab
+    bar and surrounded by letterbox bars. Three steps, each avoiding a failure
+    mode seen in practice:
+
+    1. **Left/right** from the middle band — the tab bar, if present, is at the
+       top and would widen the range if measured on row 0.
+    2. **Top** by skipping rows that span nearly the full width: those are the
+       tab bar. With a fullscreen (immersive) window there is no tab bar and the
+       first row is already the surface, so top stays 0.
+    3. **Bottom** inside the detected column range.
+
+    Measuring only the tab-bar edge (an earlier version) returned the whole
+    client for immersive fullscreen — leaving hundreds of pixels of letterbox in
+    the frame and squashing every coordinate.
     """
     import numpy as np
     rows, cols = a.shape[0], a.shape[1]
@@ -385,30 +394,34 @@ def _surface_box(a):
         return 0, 0, cols, rows
     lum = a[:, :, :3].astype(int).mean(axis=2)
     mask = lum > 12
-    n = min(rows, 240)
-    lefts = np.full(n, cols)
-    for y in range(n):
-        idx = np.where(mask[y])[0]
-        if len(idx):
-            lefts[y] = idx[0]
-    # Skip leading all-black rows (a window positioned partly off-screen), then
-    # use the first few content rows as the "full width" reference.
-    valid = np.where(lefts < cols)[0]
-    if not len(valid):
+
+    # 1) left / right from the middle band
+    band = mask[max(rows // 2 - 60, 0): min(rows // 2 + 60, rows)]
+    present = band.any(axis=0)
+    idx = np.where(present)[0]
+    if not len(idx):
         return 0, 0, cols, rows
-    first = int(valid[0])
-    base_left = int(lefts[first:first + 5].min())
+    left, right = int(idx[0]), int(idx[-1]) + 1
+
+    # 2) top: first row that is not a full-width bar
+    full = cols * 0.97
     top = 0
-    for y in range(first, n):
-        if lefts[y] < cols and lefts[y] > base_left + 20:
+    for y in range(min(140, rows)):
+        ridx = np.where(mask[y])[0]
+        if not len(ridx):
+            continue
+        if (ridx[-1] - ridx[0] + 1) < full:
             top = y
             break
-    if top == 0:
+
+    # 3) bottom within the column range
+    colband = mask[:, left:right]
+    rp = np.where(colband.any(axis=1))[0]
+    bottom = int(rp[-1]) + 1 if len(rp) else rows
+
+    if right <= left or bottom <= top:
         return 0, 0, cols, rows
-    idx = np.where(mask[top])[0]
-    left = int(idx[0]) if len(idx) else 0
-    right = int(idx[-1]) + 1 if len(idx) else cols
-    return left, top, right, rows
+    return left, top, right, bottom
 
 
 NAV_WORDS = ('上一题', '下一题', '交卷', '返回', '提交', '确认', '取消', '保存', '退出')
