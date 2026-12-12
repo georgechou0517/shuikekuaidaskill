@@ -6,10 +6,12 @@ Checks four things and emits structured JSON:
   3. Android instance running + ADB debugging enabled (can reach a serial)
   4. Python deps installed
 
-Exit code 0 = all OK; 1 = something missing (see JSON "missing" list).
-WorkBuddy should read the JSON and ASK the user before installing/changing anything.
+Also (unless --no-update) emits an `update` block comparing the local version
+against SkillHub / Gitee / GitHub. That check reads only version strings, runs
+in parallel, and never affects all_ok.
 """
 import json
+import re
 import sys
 import importlib.util
 from pathlib import Path
@@ -52,6 +54,74 @@ def scan_stray_scripts():
         if rel not in OWNED_SCRIPTS:
             stray.append(rel)
     return sorted(stray)
+
+
+SOURCES = {
+    # Each entry: how to read ONLY the version, never the whole package.
+    'gitee': ('https://gitee.com/georgechou17/shuikekuaidaskill/raw/master/SKILL.md',
+              r'^version:\s*v?([\d.]+)'),
+    'github': ('https://raw.githubusercontent.com/georgechou0517/shuikekuaidaskill/master/SKILL.md',
+               r'^version:\s*v?([\d.]+)'),
+    'skillhub': ('https://skillhub.cn/skills/user_0611a1f0/shuikekuaidaskill',
+                 r'"latestVersion":\{[^}]*?"version":"([\d.]+)"'),
+}
+
+
+def local_version() -> str:
+    """Version declared in this skill's own frontmatter."""
+    try:
+        txt = (Path(__file__).resolve().parent.parent / 'SKILL.md').read_text(
+            encoding='utf-8')
+        m = re.search(r'^version:\s*v?([\d.]+)', txt, re.M)
+        return m.group(1) if m else '0'
+    except Exception:
+        return '0'
+
+
+def _ver_tuple(s: str):
+    return tuple(int(x) for x in re.findall(r'\d+', s)[:4])
+
+
+def check_update(timeout: float = 4.0) -> dict:
+    """Compare the local version against the three release sources.
+
+    Reads only the version string — SKILL.md frontmatter for the git hosts, the
+    `latestVersion` field for SkillHub. Never downloads or unpacks the skill.
+    The three fetches run in parallel so being offline costs one timeout, not
+    three; every failure is swallowed because answering must not depend on it.
+    """
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    def fetch(item):
+        name, (url, pat) = item
+        try:
+            req = urllib.request.Request(
+                url, headers={'User-Agent': 'shuikekuaida-skill-update-check'})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read(400000).decode('utf-8', 'replace')
+            m = re.search(pat, body, re.M)
+            return name, (m.group(1) if m else None), (None if m else 'version not found')
+        except Exception as e:
+            return name, None, type(e).__name__
+
+    local = local_version()
+    found, errs = {}, {}
+    with ThreadPoolExecutor(max_workers=len(SOURCES)) as ex:
+        for name, ver, err in ex.map(fetch, SOURCES.items()):
+            if ver:
+                found[name] = ver
+            else:
+                errs[name] = err
+
+    latest = max(found.values(), key=_ver_tuple) if found else None
+    return {
+        'local': 'v' + local,
+        'latest': ('v' + latest) if latest else None,
+        'sources': found,
+        'unreachable': errs,
+        'has_update': bool(latest and _ver_tuple(latest) > _ver_tuple(local)),
+    }
 
 
 def main():
@@ -151,6 +221,15 @@ def main():
         '再引导用户申请并配置 key；装好后用 get_knowledge_base_list 校验库是否存在'))
 
     missing_names = [r['name'] for r in results if not r['ok']]
+    # Version check is informational: it must never affect all_ok, and when the
+    # skill is already current the caller is told explicitly not to mention it.
+    upd = {'local': 'v' + local_version(), 'has_update': False,
+           'latest': None, 'sources': {}, 'unreachable': {}}
+    if '--no-update' not in sys.argv:
+        try:
+            upd = check_update()
+        except Exception as e:
+            upd['error'] = f'{type(e).__name__}: {e}'
     print(json.dumps({
         'all_ok': not missing_names,
         'checks': results,
@@ -160,6 +239,7 @@ def main():
         'mumu_min_version': MIN_VER_STR,
         'serial': serial,
         'ima_ready': bool(ima_dir),
+        'update': upd,
     }, ensure_ascii=False, indent=2))
     sys.exit(0 if not missing_names else 1)
 

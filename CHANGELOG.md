@@ -32,6 +32,13 @@
 - **禁止 AI 自行全卷核验**：`--rewind` 要翻上百题、数分钟且会挪走页面。核验交用户手动确认，仅用户明确要求才执行。
 - **校准模式** `answer.py calibrate`：报屏幕比例 / 窗口状态 / 画面矩形 / 缩放，并用「OCR 文字中心 vs 控件树 bounds 中心」实测偏差，给出 `ok` 与建议。只报告，不点击、不动窗口。
 
+### 检查更新
+
+- `preflight.py` 新增 `check_update()`，输出 `update` 块：只读版本号（git 源取 `SKILL.md` 的 `version`，SkillHub 取页面 `latestVersion.version`），**三源并行**（正常约 1.8 秒，全离线约 2 秒而非 3 倍），取最高值比较。
+- 三个源：SkillHub `skillhub.cn/skills/user_0611a1f0/shuikekuaidaskill`、Gitee、GitHub（**master** 分支）。
+- **已是最新或查不到 → 一个字都不提**；有新版才问一句；**绝不自行覆盖文件**，只告知更新方式。`--no-update` 可跳过检查。
+- `update` 与 `all_ok` 完全解耦，检查失败不影响答题。
+
 ### 截图安全与环境要求
 
 - **只截 MuMu 窗口，绝不截全屏**：`FLAG_SECURE` 使 adb 截图全黑时改用 Windows 截图——先试 `PrintWindow`（MuMu 走 Qt/GPU 必黑，校验后按 hwnd 记忆避免每题重试），再回退「客户区矩形截图」，且**截前用 `WindowFromPoint` 采样证明该矩形确实显示 MuMu**，否则报错。

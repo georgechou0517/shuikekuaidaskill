@@ -121,12 +121,44 @@ os: windows
 ### 0.1 环境自检
 
 ```bash
-python scripts/preflight.py
+python scripts/preflight.py              # 含版本检查（约 1–3 秒）
+python scripts/preflight.py --no-update  # 跳过版本检查
 ```
 
 脚本输出 JSON，逐项报告：`no_extra_scripts`（skill 目录是否混入模型自写的脚本）、`mumu_installed`（是否装了网易 MuMu）、`official_cli`（是否有内置 mumu-cli.exe）、`adb_debug`（安卓实例是否启动 + ADB 本地+远程是否可连）、`python_deps`。`all_ok: true` 才能继续答题。
 
 > `no_extra_scripts` 排在第一位：如果它失败，**先清理违规脚本再谈别的**，不要因为环境正常就直接开始答题。
+
+#### 版本检查：只在有更新时说话
+
+输出里的 `update` 字段来自 `preflight.check_update()`——**只读版本号，不下载整包**：
+
+```json
+{"update": {"local": "v26.12.2", "latest": "v26.12.3",
+            "sources": {"gitee": "26.12.3", "github": "26.12.3", "skillhub": "26.12.1"},
+            "unreachable": {}, "has_update": true}}
+```
+
+它并发读取三个源的版本（`SKILL.md` frontmatter 的 `version`，SkillHub 取页面里的 `latestVersion.version`），比较后取最高值。三个源：
+
+| 源 | 地址 |
+|---|---|
+| SkillHub | <https://skillhub.cn/skills/user_0611a1f0/shuikekuaidaskill> |
+| Gitee | <https://gitee.com/georgechou17/shuikekuaidaskill> |
+| GitHub | <https://github.com/georgechou0517/shuikekuaidaskill> |
+
+**行为规则（硬性）：**
+
+- `has_update: false` → **一个字都不要提。** 不说"已是最新"、不说"检查过了"、不报告版本号。直接进入答题流程。
+- `has_update: true` → 一句话告知并询问，例如：
+  > 「检测到新版本 v26.12.3（当前 v26.12.2），要现在更新吗？更新源：SkillHub / Gitee / GitHub。」
+- `latest: null` 或 `unreachable` 非空 → 视为**检查不了**，同样**不要提**。离线是常态，不能因此打断答题。
+- **不得自行更新。** 不覆盖、不删除、不改写任何 skill 文件。用户同意后只告知更新方式：
+  - SkillHub 用户 → 在该页重新安装/更新；
+  - Gitee / GitHub 用户 → `git pull`，或下载新包替换整个目录。
+- 更新检查失败**不影响** `all_ok`，`update` 与答题能力无关，绝不要把它当环境问题处理。
+
+只有用户主动问「有没有新版本」时，才允许把 `sources` 里各源的具体版本念出来（含 SkillHub 落后于 git 仓库这种情况）。
 
 #### 缺项处理：一律先问用户，不擅自安装或修改
 

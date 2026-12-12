@@ -229,7 +229,24 @@ D:\Program Files\Netease\MuMu Player 12
 
 ---
 
-## 七、文件说明
+## 七、会自己检查更新
+
+每次自检环境时，它会顺手看一眼版本：**只读版本号，不下载东西**，三个源并行查（1–2 秒）。
+
+| 源 | 地址 |
+|---|---|
+| SkillHub | <https://skillhub.cn/skills/user_0611a1f0/shuikekuaidaskill> |
+| Gitee | <https://gitee.com/georgechou17/shuikekuaidaskill> |
+| GitHub | <https://github.com/georgechou0517/shuikekuaidaskill> |
+
+- **已是最新 → 它一个字都不会说**，不会因为你每次用都念一遍"已是最新版本"。
+- **有新版 → 只问一句**「检测到 v26.12.3（当前 v26.12.2），要更新吗？」
+- **查不到（断网/被墙）→ 同样不说话**，不打断答题。
+- 它**不会自己改文件**。你同意后，它只告诉你该怎么更新（SkillHub 重新安装 / `git pull` / 下载新包替换）。
+
+不想让它查，跑自检时加 `--no-update` 即可。
+
+## 八、文件说明
 
 ```
 shuikekuaida-skill/
@@ -253,7 +270,7 @@ shuikekuaida-skill/
 
 > 请**不要**往 `scripts/` 里加自己的脚本 —— 自检会检测到并拦下来。缺什么能力就直接说，让工具升级。
 
-## 八、它会自己攒经验
+## 九、它会自己攒经验
 
 第一次在某个答题 App 上使用时，它会记下这个 App 的布局规律（选项按钮在哪个控件、哪种题型要点哪儿、有哪些坑），存成 `platforms/<平台名>.md`。
 
@@ -264,7 +281,7 @@ shuikekuaida-skill/
 - 认不出是什么 App 时，它会**问你**，不会瞎猜（猜错比不问更糟）。
 - 这些文件你可以直接打开看、手动补充或修正。写错了删掉也行。
 
-## 九、许可证
+## 十、许可证
 
 本项目采用 **MIT License**。
 
