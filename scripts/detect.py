@@ -125,6 +125,40 @@ def strip_leading_letter(text: str, letter: str) -> str:
     return t.lstrip(' .,;:、，。；：）)】]').strip()
 
 
+def _looks_like_timer(text: str) -> bool:
+    """True for countdowns like '05天23:17:22' or '00:58:33'.
+
+    Keyed on the presence of a colon plus an all-digit core, instead of a
+    strict HH:MM:SS regex. The old regex missed the Chinese-unit form
+    ("05天23:17:22") because '天' broke the match, so the timer survived
+    filtering and took option slot A.
+    """
+    t = (text or '').strip()
+    if not re.search(r'[:：]', t):
+        return False
+    digits = re.sub(r'\D', '', t)
+    if not digits or len(digits) > 10:
+        return False
+    rest = re.sub(r'\d', '', t)
+    rest = re.sub(r'[:：\s.\-·]', '', rest)
+    return all(ch in '天日时分秒小时' for ch in rest)
+
+
+def _dominant_column(blocks: list, tol: int = 50) -> list:
+    """Largest set of blocks sharing a left edge — the option column.
+
+    Options are left-aligned, while a timer sits far right and the stem starts
+    further left. Only used when such a column clearly exists, so 2-per-row
+    grid layouts (two columns) are not truncated.
+    """
+    best = []
+    for anchor in blocks:
+        grp = [b for b in blocks if abs(b['x0'] - anchor['x0']) <= tol]
+        if len(grp) > len(best):
+            best = grp
+    return best
+
+
 def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = None) -> list:
     """2D cluster option cells; row-major numbering A,B,C..."""
     if blocks is None:
@@ -137,30 +171,31 @@ def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = Non
             continue
         if b['x0'] <= img_w * 0.03:
             continue
-        if '型题' in b['text'] or ':' in b['text'][:3]:
+        if '型题' in b['text']:
             continue
-        # Timers/counters like "01:07:45" or "1/100" sit above the stem.
-        t = b['text'].replace(' ', '')
-        if re.fullmatch(r'\d{1,2}(:\d{1,2}){1,2}', t) or re.fullmatch(r'\d+/\d+', t):
+        # Countdown ("05天23:17:22" / "00:58:33") and progress ("1/100").
+        if _looks_like_timer(b['text']):
             continue
-        if len(b['text']) <= 8 and b['text'].replace('/', '').replace('.', '').isdigit():
+        if re.fullmatch(r'\d+/\d+', b['text'].replace(' ', '')):
             continue
         kept.append(b)
 
-    # Drop the stem. It is normally the topmost block and begins with a number
-    # ("3." / "12、"). Width is unreliable because options can be long, so only
-    # fall back to the widest-block heuristic when no numbered block is found.
+    # Drop the stem by its leading question number ("3." / "12、") wherever it
+    # sits. Guessing by "topmost block" broke as soon as a timer appeared above
+    # the stem; the old widest-block fallback could also delete a long option.
     if len(kept) > 1:
-        kept.sort(key=lambda b: b['y0'])
-        top = kept[0]
-        if re.match(r'^\s*\d+\s*[.、．]', top['text']):
-            kept = kept[1:]
-        else:
-            widths = sorted(b['width'] for b in kept)
-            median_w = widths[len(widths) // 2]
-            widest = max(kept, key=lambda b: b['width'])
-            if widest['width'] > 2.0 * max(median_w, 1) and widest['width'] > img_w * 0.18:
-                kept = [b for b in kept if b is not widest]
+        stems = [b for b in kept if re.match(r'^\s*\d+\s*[.、．]', b['text'])]
+        if stems:
+            stem = max(stems, key=lambda b: b['width'])
+            kept = [b for b in kept if b is not stem]
+
+    # Keep only the dominant left-aligned column when it clearly dominates.
+    # The 60% floor protects 2-per-row grid layouts: there each column holds
+    # only half the options, so neither qualifies and both are kept.
+    if len(kept) > 3:
+        column = _dominant_column(kept, tol=50)
+        if len(column) >= 3 and len(column) >= 0.6 * len(kept):
+            kept = column
     if not kept:
         return []
 
