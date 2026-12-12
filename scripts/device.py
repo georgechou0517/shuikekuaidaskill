@@ -61,12 +61,13 @@ def find_mumu_root() -> str:
             candidates.append(m.group(1).strip())
     except Exception:
         pass
+    # Standard install locations only. Per-machine custom paths belong in the
+    # user-profile cache file, not in shipped code — a hard-coded drive path is
+    # both useless to others and a fingerprint of the author's machine.
     candidates += [
         r'C:\Program Files\Netease\MuMu Player 12',
         r'D:\Program Files\Netease\MuMu Player 12',
         r'E:\Program Files\Netease\MuMu Player 12',
-        r'D:\MuMuPlayer',
-        r'E:\MuMuPlayer',
     ]
     for root in candidates:
         if not root:

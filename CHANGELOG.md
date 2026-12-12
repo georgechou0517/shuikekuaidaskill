@@ -59,7 +59,7 @@
 ### 分发安全
 
 - **本机安装路径缓存移出 skill 目录**：改存 `%USERPROFILE%\.workbuddy\shuikekuaida_mumu_path.txt`。原先写在 `SKILL.md` 同级，打包时会被一并分发——既泄露本机路径，别人拿到也是无效缓存。旧位置仍兼容读取（`_LEGACY_CACHE`），不影响已装用户。
-- **文档示例脱敏**：`preflight` 示例输出中的真实内网 IP（`192.168.1.9`）与本机安装路径（`E:\MuMuPlayer`）已换成通用占位值（`emulator-5554`、`D:\Program Files\Netease\MuMu Player 12`）。
+- **文档示例脱敏**：`preflight` 示例输出中的真实内网 IP 与本机安装路径，已换成通用占位值（模拟器串口号、标准安装目录）。
 - README 新增「分发包自检」：给出 `grep` 命令，打包前扫盘符路径与内网 IP。
 
 ---
