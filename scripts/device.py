@@ -210,14 +210,83 @@ def _find_mumu_hwnd():
     return best
 
 
-def grab_windows(d: u2.Device):
-    """Capture the emulator through the Windows screen instead of adb.
+def _looks_like_ui(img) -> bool:
+    """Reject captures that are uniform or too dark to be a real screen.
 
-    Some quiz apps set FLAG_SECURE so `adb screencap` returns black. Windows
-    capture still works, but includes MuMu's own tab bar. MuMu's tab bar is the
-    only saturated (coloured) band near the top — the Android status bar below
-    it is a flat colour — so we cut at the last coloured row and scale the rest
-    to the device resolution, keeping adb coordinate space.
+    `PrintWindow` returns black for GPU-rendered windows (MuMu/Vulkan), and a
+    black frame would silently poison OCR, so validity is checked before use.
+    """
+    import numpy as np
+    a = np.asarray(img.convert('RGB')).astype(int)
+    if a.size == 0 or a.std() < 5:
+        return False
+    lum = a.mean(axis=2)
+    return float((lum > 120).mean()) > 0.08
+
+
+def _client_visible_on_screen(u32, hwnd, w, h, need=1.0) -> bool:
+    """Whether the emulator's client area is fully shown, nothing covering it.
+
+    Samples points inside the client rect and asks which window is on top there.
+    Any point owned by another window means the rect is (partly) covered, so a
+    screen grab would mix that window's pixels into the frame. Off-screen points
+    are skipped rather than counted as misses.
+    """
+    import ctypes
+    from ctypes import wintypes
+    GA_ROOT = 2
+    root = u32.GetAncestor(hwnd, GA_ROOT)
+    sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    base = wintypes.POINT(0, 0)
+    u32.ClientToScreen(hwnd, ctypes.byref(base))
+    hits = total = 0
+    for fx in (0.05, 0.25, 0.5, 0.75, 0.95):
+        for fy in (0.05, 0.25, 0.5, 0.75, 0.95):
+            px, py = int(base.x + w * fx), int(base.y + h * fy)
+            if not (0 <= px < sw and 0 <= py < sh):
+                continue
+            top = u32.WindowFromPoint(wintypes.POINT(px, py))
+            total += 1
+            if top and u32.GetAncestor(top, GA_ROOT) == root:
+                hits += 1
+    return total > 0 and (hits / total) >= need
+
+
+def _fullscreen_app_active() -> bool:
+    """True when a fullscreen app (typically a game) owns the screen.
+
+    Uses the shell's notification state: QUNS_BUSY (2) or
+    QUNS_RUNNING_D3D_FULL_SCREEN (3) mean something is running exclusively
+    fullscreen. In that case we must NOT steal focus — doing so would yank the
+    user out of the game.
+    """
+    import ctypes
+    state = ctypes.c_int(0)
+    try:
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+    except Exception:
+        return False
+    return hr == 0 and state.value in (2, 3)
+
+
+def grab_windows(d: u2.Device):
+    """Capture only the emulator window (never the whole screen).
+
+    Quiz apps that set FLAG_SECURE make `adb screencap` return black, so we fall
+    back to Windows. Invariants, in order of importance:
+
+    1. **Only the instance's pixels.** The grab is always clipped to MuMu's
+       client rect, so a game or any other window can never end up in the frame
+       by accident.
+    2. **Prove the rect really is MuMu.** Before reading pixels we hit-test the
+       rect; if something else owns it, grabbing would capture *that*.
+    3. **Don't interrupt an exclusive-fullscreen game.** When a fullscreen app
+       is detected we raise instead of stealing focus. Otherwise the emulator is
+       briefly brought to front, captured, and the previous window restored —
+       a fraction of a second, and only when it was covered.
+
+    The window must not be minimised. A **maximised** window is the most
+    reliable; F11 fullscreen also works but is not required.
     """
     import ctypes
     from ctypes import wintypes
@@ -228,26 +297,115 @@ def grab_windows(d: u2.Device):
     if not hwnd:
         raise RuntimeError('MuMu window not found for Windows capture.')
     u32 = ctypes.windll.user32
+    if u32.IsIconic(hwnd):
+        raise RuntimeError(
+            'MuMu 窗口已最小化，无法截图。请恢复窗口——推荐「最大化」，'
+            '不要最小化，也不必用 F11 全屏。')
+
+    wr = wintypes.RECT()
+    u32.GetWindowRect(hwnd, ctypes.byref(wr))
     rc = wintypes.RECT()
     u32.GetClientRect(hwnd, ctypes.byref(rc))
     w, h = rc.right - rc.left, rc.bottom - rc.top
-    pt = wintypes.POINT(0, 0)
-    u32.ClientToScreen(hwnd, ctypes.byref(pt))
-    shot = ImageGrab.grab(bbox=(pt.x, pt.y, pt.x + w, pt.y + h),
-                          all_screens=True).convert('RGB')
-    dev_w, dev_h = _device_size(d)
+    if w <= 0 or h <= 0:
+        raise RuntimeError('MuMu 窗口尺寸为 0，无法截图（窗口可能已最小化）。')
 
-    a = np.asarray(shot)
+    base = wintypes.POINT(0, 0)
+    u32.ClientToScreen(hwnd, ctypes.byref(base))
+
+    # A window larger than the screen cannot be captured in full — the grab gets
+    # clipped and every coordinate drifts. Happens with F11 fullscreen, which is
+    # exactly why a maximised window is the recommended setup.
+    sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+    if base.x < -3 or base.y < -3 or base.x + w > sw + 3 or base.y + h > sh + 3:
+        raise RuntimeError(
+            'MuMu 的画面超出了屏幕范围（{0}x{1} 窗口 @ ({2},{3})，屏幕 {4}x{5}）。'
+            '这通常是因为用了 F11 全屏——全屏时窗口比屏幕大，截图会被裁掉、坐标也会偏。\n'
+            '请改回「最大化窗口」再试：最大化不会超出屏幕，也是推荐用法。'.format(
+                w, h, base.x, base.y, sw, sh))
+
+    # 1) PrintWindow — free of overlap, but MuMu paints via Qt/GPU and usually
+    #    returns black, so the frame is validated before being trusted.
+    shot = None
+    try:
+        cand = ImageGrab.grab(window=hwnd).convert('RGB')
+        if _looks_like_ui(cand):
+            win_w = max(wr.right - wr.left, 1)
+            win_h = max(wr.bottom - wr.top, 1)
+            sx, sy = cand.width / win_w, cand.height / win_h
+            try:
+                shot = cand.crop((int((base.x - wr.left) * sx),
+                                  int((base.y - wr.top) * sy),
+                                  int((base.x - wr.left + w) * sx),
+                                  int((base.y - wr.top + h) * sy)))
+            except Exception:
+                shot = cand
+    except Exception:
+        shot = None
+
+    # 2) Screen grab of the client rect — only with proof that the whole rect
+    #    shows the emulator. FOCUS IS NEVER STOLEN: bringing MuMu to the front
+    #    would interrupt whatever the user is doing (notably a borderless
+    #    fullscreen game), which defeats the purpose of this tool. If the window
+    #    is covered we stop and say so instead.
+    if shot is None:
+        if not _client_visible_on_screen(u32, hwnd, w, h):
+            if _fullscreen_app_active():
+                raise RuntimeError(
+                    '检测到全屏应用正在运行，且 MuMu 的画面没有完整显示，无法在不打扰它的'
+                    '前提下截图。请改用窗口模式运行游戏，或让 MuMu 窗口完整露出来。'
+                    '本工具绝不会把 MuMu 抢到前台。')
+            raise RuntimeError(
+                'MuMu 的画面没有完整显示在屏幕上（被其他窗口挡住或移出屏幕）。'
+                '为保证只截取模拟器内容、不截到别处的画面，已停止截图。\n'
+                '请让 MuMu 窗口完整露出来：不要最小化；推荐「最大化窗口」，'
+                '并与聊天窗口并排摆放、避免重叠。'
+                '本工具不会把 MuMu 抢到前台，以免打断你的游戏。')
+        shot = ImageGrab.grab(bbox=(base.x, base.y, base.x + w, base.y + h),
+                              all_screens=True).convert('RGB')
+
+    dev_w, dev_h = _device_size(d)
+    left, top, right, bottom = _surface_box(np.asarray(shot))
+    return shot.crop((left, top, right, bottom)).resize((dev_w, dev_h))
+
+
+def _surface_box(a):
+    """Locate the Android surface inside a window capture.
+
+    MuMu's client area is a tab bar on top plus the Android surface, which is
+    letterboxed. The tab bar spans the full client width, while the surface
+    starts after a left gutter — so the first row whose leftmost non-black pixel
+    jumps right marks the top of the surface. Using this instead of a fixed
+    guess keeps cropping correct across window sizes.
+    """
+    import numpy as np
+    rows, cols = a.shape[0], a.shape[1]
+    if a.ndim != 3 or rows < 20:
+        return 0, 0, cols, rows
+    lum = a[:, :, :3].astype(int).mean(axis=2)
+    mask = lum > 12
+    n = min(rows, 240)
+    lefts = np.full(n, cols)
+    for y in range(n):
+        idx = np.where(mask[y])[0]
+        if len(idx):
+            lefts[y] = idx[0]
+    head = lefts[:5]
+    head = head[head < cols]
+    if not len(head):
+        return 0, 0, cols, rows
+    base_left = int(head.min())
     top = 0
-    # MuMu's tab bar is a thin strip of saturated icon pixels near the very top.
-    # Require a real cluster (>20 coloured px in a row) so stray anti-aliased
-    # pixels further down are not mistaken for the bar.
-    scan = a[: min(80, h)]
-    sat = scan.max(axis=2).astype(int) - scan.min(axis=2).astype(int)
-    rows = np.where((sat > 40).sum(axis=1) > 20)[0]
-    if len(rows) and rows.max() <= 60:
-        top = int(rows.max()) + 2
-    return shot.crop((0, top, w, h)).resize((dev_w, dev_h))
+    for y in range(5, n):
+        if lefts[y] < cols and lefts[y] > base_left + 20:
+            top = y
+            break
+    if top == 0:
+        return 0, 0, cols, rows
+    idx = np.where(mask[top])[0]
+    left = int(idx[0]) if len(idx) else 0
+    right = int(idx[-1]) + 1 if len(idx) else cols
+    return left, top, right, rows
 
 
 NAV_WORDS = ('上一题', '下一题', '交卷', '返回', '提交', '确认', '取消', '保存', '退出')
