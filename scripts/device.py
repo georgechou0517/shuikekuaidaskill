@@ -314,14 +314,15 @@ def grab_windows(d: u2.Device):
     u32.ClientToScreen(hwnd, ctypes.byref(base))
 
     # A window larger than the screen cannot be captured in full — the grab gets
-    # clipped and every coordinate drifts. Happens with F11 fullscreen, which is
-    # exactly why a maximised window is the recommended setup.
+    # clipped and every coordinate drifts. Seen with some full-screen modes;
+    # note a plain F11 that fills the screen exactly is fine (1:1, measured).
     sw, sh = u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
     if base.x < -3 or base.y < -3 or base.x + w > sw + 3 or base.y + h > sh + 3:
         raise RuntimeError(
-            'MuMu 的画面超出了屏幕范围（{0}x{1} 窗口 @ ({2},{3})，屏幕 {4}x{5}）。'
-            '这通常是因为用了 F11 全屏——全屏时窗口比屏幕大，截图会被裁掉、坐标也会偏。\n'
-            '请改回「最大化窗口」再试：最大化不会超出屏幕，也是推荐用法。'.format(
+            'MuMu 的窗口超出了屏幕范围（{0}x{1} 窗口 @ ({2},{3})，屏幕 {4}x{5}）。'
+            '这样截图会被屏幕边界裁掉、坐标也会偏，因此已停止。\n'
+            '请改用「最大化窗口」，或让窗口完整落在屏幕内再试。'
+            '（注：若全屏后尺寸刚好等于屏幕，是没问题的。）'.format(
                 w, h, base.x, base.y, sw, sh))
 
     # 1) PrintWindow — free of overlap, but MuMu paints via Qt/GPU and usually
