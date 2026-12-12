@@ -298,6 +298,29 @@ def locate_choice_buttons(d: u2.Device) -> list:
     return cells
 
 
+def row_is_selected(img, y: int, x_end: int = 200, r: int = 26,
+                    min_blue: int = 200) -> bool:
+    """Whether the option row at height `y` shows the selected (blue) marker.
+
+    Needed for A1/A3/A4-type questions, whose options are custom-drawn: there is
+    no widget and no `checked` flag, so a swallowed tap looks identical to a
+    successful one. The app fills the circle blue when chosen — measured on a
+    real screen: unselected mean RGB ≈ (238,238,238) with 0% blue pixels,
+    selected ≈ (136,196,240) with 66% blue.
+    """
+    import numpy as np
+    box = (0, max(y - r, 0), max(x_end, 1), y + r)
+    try:
+        crop = np.array(img.crop(box).convert('RGB'))
+    except Exception:
+        return False
+    if crop.size == 0:
+        return False
+    b = crop[:, :, 2].astype(int)
+    rr = crop[:, :, 0].astype(int)
+    return int(((b - rr) > 40).sum()) > min_blue
+
+
 def click_button(d: u2.Device, keywords) -> dict:
     """Tap a footer button via the accessibility tree (exact bounds, no OCR).
 

@@ -144,6 +144,19 @@ def apply(d, answer: str) -> dict:
                 time.sleep(0.25)
                 tapped.append({'letter': L, 'x': c['circle_x'], 'y': c['y'],
                                'text': c['text'], 'source': 'ocr'})
+            # Custom-drawn options (A1/A3/A4) have no `checked`; verify by pixel
+            # and retry once, else a swallowed tap silently leaves it unselected.
+            check = screenshot(d)
+            missed = [L for L in act['letters']
+                      if not dev.row_is_selected(check, by_letter[L]['y'])]
+            if missed:
+                for L in missed:
+                    d.click(by_letter[L]['circle_x'], by_letter[L]['y'])
+                    time.sleep(0.3)
+                check = screenshot(d)
+                still = [L for L in act['letters']
+                         if not dev.row_is_selected(check, by_letter[L]['y'])]
+                tapped.append({'retried': missed, 'still_unselected': still})
 
     time.sleep(0.3)
     nxt = click_button(d, ('下一题',))
@@ -156,6 +169,9 @@ def main():
     for f in (CTL, STATE, CURSOR):
         f.unlink(missing_ok=True)
     CTL.write_text('', encoding='utf-8')
+    # CURSOR must exist before the loop reads it, otherwise every iteration
+    # raises FileNotFoundError and the process spins uselessly (observed).
+    CURSOR.write_text('0', encoding='utf-8')
 
     _log('connecting...')
     root = find_mumu_root()

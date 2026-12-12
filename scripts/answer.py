@@ -99,6 +99,18 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
         d.click(x, y)
         time.sleep(0.25)
         tapped.append({'letter': L, 'x': x, 'y': y, 'text': c['text']})
+    # Custom-drawn options expose no `checked`, so verify by pixels and retry:
+    # otherwise a swallowed tap is indistinguishable from success (this is how
+    # an A3-type question ended up with nothing selected).
+    check = screenshot(d)
+    missed = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'])]
+    if missed:
+        for L in missed:
+            d.click(by_letter[L]['circle_x'], by_letter[L]['y'])
+            time.sleep(0.3)
+        check = screenshot(d)
+        still = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'])]
+        tapped.append({'retried': missed, 'still_unselected': still})
     return {'cells': ocr_cells, 'tapped': tapped, 'source': 'ocr'}
 
 
