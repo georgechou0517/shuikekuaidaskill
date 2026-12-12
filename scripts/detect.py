@@ -7,6 +7,7 @@ Three question families:
 """
 import sys
 import re
+import unicodedata
 from pathlib import Path
 import numpy as np
 import cv2
@@ -118,10 +119,13 @@ def strip_leading_letter(text: str, letter: str) -> str:
     Only call this when the cell's x0 proves the circle letter was captured
     (see locate_options); calling it blind would damage real options like
     "A型行为" whose first character is genuinely an option letter.
+    Full-width forms ("Ａ腰穿") are normalised first — OCR emits them regularly.
     """
     t = (text or '').strip()
-    if len(t) >= 2 and t[0].upper() == letter:
-        t = t[1:]
+    if len(t) >= 2:
+        head = unicodedata.normalize('NFKC', t[0]).upper()
+        if head == letter.upper():
+            t = t[1:]
     return t.lstrip(' .,;:、，。；：）)】]').strip()
 
 

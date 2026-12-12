@@ -451,7 +451,38 @@ echo "11:A" >> "$TEMP/shuikekuaida_live/ctl.txt"
 
 实测（80 题医学伦理学）：首次 `ready` 约 20 秒；此后每题 **5–7 秒**（含截图+OCR+点击+翻页+识别下一题），对比单次调用的 18.4 秒/题。
 
-### 6. 交卷（仅用户明确授权时）
+### 6. 补答未完成的题目（只补空白题）
+
+用于**修漏**：点击被吞、中途中断、翻页过快等原因导致某些题一个选项都没选。**不碰已答的题。**
+
+```bash
+python scripts/answer.py scan              # 从当前题往后扫，停在第一道空白题
+python scripts/answer.py scan --rewind     # 先回第 1 题再往后扫，覆盖全卷
+```
+
+**原理**：逐题翻页（`上一题`/`下一题`），检查该题是否有选项处于**选中态**——选中后按钮会变色。判定顺序：
+
+1. 控件有 `checkable`（radio）→ 读 `checked`；
+2. 控件无 `checkable`（A 型整行 `FrameLayout`）→ 像素判据 `row_is_selected`；
+3. 完全没有选项控件 → OCR 行坐标 + 像素判据。
+
+`scan` **只报告、不作答**（作答需要你先定答案，脚本不猜）。拿到结果后的标准循环：
+
+```bash
+python scripts/answer.py scan            # -> {"found_unanswered": true, "progress": [72,100], "options":[...]}
+# 读题干与选项，定出答案
+python scripts/answer.py now --answer A --next
+python scripts/answer.py scan            # 继续找下一道空白题，直到 found_unanswered=false
+```
+
+要点：
+
+- `scanned` 是本次跳过的**已答**题数；`detected_via` 告诉你判定走的哪条通道（`checked`/`pixel`/`pixel-ocr`）。
+- 返回 `found_unanswered: false` 表示扫描范围内没有空白题（可能已全答完，或前面还有遗漏——用 `--rewind` 重扫）。
+- 仍受「必须逐题」约束：**不要**改成先扫全卷收集答案再统一回填，`scan` 只是找位置，不是批量抓题。
+- 判断题若判断不出选中态，会按"空白"报告并附 `judge_icons`，由你决定是否补答。
+
+### 7. 交卷（仅用户明确授权时）
 
 ```bash
 python scripts/answer.py submit            # 点「交卷」并在弹窗里点确认
@@ -560,6 +591,7 @@ python scripts/answer.py submit            # 点「交卷」并在弹窗里点�
 | `Not on a quiz page` 报错 | 当前不是答题页（目录/书签/文章页）。进到具体题目再作答；`inspect` 里看 `is_quiz_page` 确认 |
 | 选项识别不全 / 多出计时器项 | `locate_options` 已过滤 `HH:MM:SS` 与 `n/n` 进度，并按题号剔除题干、按左对齐列剔离群块。若仍异常，`inspect` 看 `screen_text` 里是否有**带中文单位**的计时器（如 `05天23:17:22`） |
 | **选项整体错位一位**（A 是计时器、B 是题干） | 典型症状：计时器未被过滤 → 抢占 A，题干被挤到 B，真实选项顺延、末位丢失。已修（`_looks_like_timer` + 题号识别 + 列过滤），若复现请把 `inspect` 的 `screen_text` 与 `options` 原文贴出 |
+| **选项 A 是标题栏**（bounds 为 `(0,42,1920,124)`） | 工具栏也是 `clickable=true` 且全屏宽，被整行判据误收。已在整行判据加下界 `y0 > 屏高*0.18` 排除；若复现请贴 `options[i].bounds` |
 | **B1/B2 型题点了没反应** | 该题型「选项文字在上、按钮在下」。必须走控件树 `locate_choice_buttons`（`choice_gv` 里的 RadioButton）。看 `inspect` 的 `options_source` 是否为 `tree`；若是 `ocr` 且 y 坐标在上半屏，说明控件树没命中 |
 | B1 题 A 项是「(78-80)共用备选答案」 | 分组标题被当成选项。`find_stem_blocks` 已支持 `(共3分)` 形式；若复现贴 `screen_text` |
 | 判断题定位错 | `inspect` 看 judge_icons；颜色失败时加 `--flip` 或 `--type judge` |

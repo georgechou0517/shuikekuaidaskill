@@ -285,6 +285,7 @@ def locate_choice_buttons(d: u2.Device) -> list:
     def as_cell(n, x0, y0, x1, y1):
         return {'x': (x0 + x1) // 2, 'y': (y0 + y1) // 2,
                 'bounds': (x0, y0, x1, y1),
+                'checkable': n.get('checkable') == 'true',
                 'checked': n.get('checked') == 'true',
                 'enabled': n.get('enabled') != 'false'}
 
@@ -324,10 +325,15 @@ def locate_choice_buttons(d: u2.Device) -> list:
             continue
         x0, y0, x1, y1 = b
         w, h = x1 - x0, y1 - y0
-        # Option rows are tall-ish, nearly full width, above the footer bar.
+        # Option rows are tall-ish, nearly full width, between the header and
+        # the footer bar. The bounds matter: the toolbar is also clickable and
+        # full-width (0,42,1920,124), so without the upper bound it would be
+        # taken as option A and shift every real option down by one.
         if not (40 <= h <= 160):
             continue
         if w < dev_w * 0.5:
+            continue
+        if y0 < dev_h * 0.18:
             continue
         if y0 > dev_h * 0.88:
             continue

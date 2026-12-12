@@ -167,6 +167,106 @@ def cmd_inspect(args):
     }, ensure_ascii=False, indent=2))
 
 
+def question_state(d, img=None, blocks=None):
+    """Whether the question on screen already has an option chosen.
+
+    Returns (answered, selected_letters, via). Checks the control tree first:
+    radios carry a real `checkable`/`checked` pair, so `checked` is
+    authoritative. Full-width FrameLayout rows (A1/A3-type) are clickable but
+    have no `checkable`, and their `checked` stays False forever — for those
+    fall back to the pixel test on the option row.
+    """
+    buttons = dev.locate_choice_buttons(d)
+    if buttons and any(b.get('checkable') for b in buttons):
+        sel = [b['letter'] for b in buttons if b['checked']]
+        return bool(sel), sel, 'checked'
+    if buttons:
+        if img is None:
+            img = screenshot(d)
+        sel = [b['letter'] for b in buttons if dev.row_is_selected(img, b['y'])]
+        return bool(sel), sel, 'pixel'
+    # No usable widgets: fall back to OCR cells and test their rows.
+    if img is None:
+        img = screenshot(d)
+    cells = detect.locate_options(img, expected_count=6, blocks=blocks)
+    sel = [c['letter'] for c in cells if dev.row_is_selected(img, c['y'])]
+    return bool(sel), sel, 'pixel-ocr'
+
+
+def cmd_scan(args):
+    """Walk the paper and stop at the first question with nothing selected.
+
+    Only reports — it never answers. Intended for repairing questions left blank
+    by a failed click or an interrupted run.
+    """
+    root, serial, d = get_device(args.vmindex)
+    start = dev.read_progress(d)
+    if not start:
+        print(json.dumps({'error': 'progress not readable (not on a quiz page?)'},
+                         ensure_ascii=False))
+        sys.exit(1)
+    total = start[1]
+    page = start[0]
+
+    # Optionally rewind to Q1 so nothing before the cursor is skipped.
+    if args.rewind:
+        for _ in range(total + 2):
+            p = dev.read_progress(d)
+            if p and p[0] <= 1:
+                page = 1
+                break
+            if dev.click_button(d, ('上一题',)).get('via') == 'none':
+                break
+            time.sleep(0.35)
+        page = (dev.read_progress(d) or (page, total))[0]
+
+    scanned = 0
+    limit = args.limit
+    while scanned < limit and scanned < total + 1:
+        img = screenshot(d)
+        blocks = detect._ocr(img)
+        if not detect.is_quiz_page(img, blocks):
+            print(json.dumps({'error': 'left the quiz page', 'at': page,
+                              'scanned': scanned}, ensure_ascii=False))
+            return
+        answered, sel, via = question_state(d, img, blocks)
+        if not answered:
+            cells = detect.locate_options(img, expected_count=6, blocks=blocks)
+            buttons = dev.locate_choice_buttons(d)
+            if buttons:
+                for b in buttons:
+                    i = ord(b['letter']) - 65
+                    b['text'] = cells[i]['text'] if i < len(cells) else ''
+                shown = buttons
+            else:
+                shown = cells
+            print(json.dumps({
+                'found_unanswered': True,
+                'progress': dev.read_progress(d),
+                'scanned': scanned,
+                'detected_via': via,
+                'type': detect.detect_type(img, blocks),
+                'screen_text': [b['text'] for b in blocks],
+                'options': shown,
+                'judge_icons': detect.detect_judge_icons(img),
+            }, ensure_ascii=False, indent=2))
+            return
+        scanned += 1
+        if dev.click_button(d, ('下一题',)).get('via') == 'none':
+            break
+        time.sleep(0.35)
+        newp = dev.read_progress(d)
+        if not newp or newp[0] == page:
+            break
+        page = newp[0]
+    print(json.dumps({
+        'found_unanswered': False,
+        'scanned': scanned,
+        'progress': dev.read_progress(d),
+        'note': 'no blank question found in the scanned range',
+    }, ensure_ascii=False, indent=2))
+
+
 def cmd_now(args):
     root, serial, d = get_device(args.vmindex)
     img = screenshot(d)
@@ -288,6 +388,15 @@ def main():
     bat.add_argument('--submit', action='store_true',
                      help='submit after the last question (only when user opted in)')
     bat.set_defaults(func=cmd_batch)
+
+    sc = sub.add_parser('scan',
+                        help='walk the paper, stop at the first BLANK question '
+                             '(report only, never answers)')
+    sc.add_argument('--rewind', action='store_true',
+                    help='go back to Q1 first so earlier blanks are not skipped')
+    sc.add_argument('--limit', type=int, default=200,
+                    help='max questions to walk before giving up')
+    sc.set_defaults(func=cmd_scan)
 
     sub_p = sub.add_parser('submit', help='click 交卷 and confirm (opt-in only)')
     sub_p.add_argument('--delay', type=float, default=1.0)
