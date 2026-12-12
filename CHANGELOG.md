@@ -14,7 +14,8 @@
 
 ### 平台长期记忆
 
-- `platforms/` 目录，一个 App 一个 Markdown：`_template.md` 定义格式，`人卫.md` 为实测记录。
+- `platforms/` 目录，一个 App 一个 Markdown：`_template.md` 定义格式，`人卫.md` 为实测记录**并作为包内自带的参考示例**。
+  - 人卫.md 中的 resource-id / bounds / 按钮坐标来自**特定版本 + 1920×1080**，App 升级或换设备可能失效；以 `calibrate` / `inspect` 实测为准，不符即更新，不硬套旧坐标。
 - `device.detect_platform()` 按包名识别（`com.pmph.irenwei` → 人卫），只认精确命中；未知返回 `confidence: unknown`，**必须询问用户，禁止按界面文字猜测**。
 - 流程（SKILL.md 第 0.3 步）：`high` → 读对应文件并照做；`unknown` → 问用户后建档；边用边记（新题型 / 新控件 / 新坑 / 纠正旧记录）。
 - 人卫经验入库：A 型整行 `FrameLayout`（1868×70，中心 x=960）、B 型 `choice_gv` 内 44×44 RadioButton（y=828，x=142/375/608/841/1074）、关键 resource-id、计时器含「天」、分组标题「共」字、像素判据阈值。
