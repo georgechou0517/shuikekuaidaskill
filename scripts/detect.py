@@ -159,6 +159,23 @@ def _dominant_column(blocks: list, tol: int = 50) -> list:
     return best
 
 
+def find_stem(blocks: list):
+    """Locate the question stem among candidate blocks.
+
+    Primary signal: a trailing score marker like "(1分)" / "（2 分）". It is an
+    app UI token, so options essentially never carry it — far more reliable than
+    position or width. Fallback: a leading question number ("3." / "12、").
+    Returns None when neither matches, so the caller deletes nothing.
+    """
+    scored = [b for b in blocks if re.search(r'[（(]\s*\d+\s*分', b['text'])]
+    if scored:
+        return max(scored, key=lambda b: b['width'])
+    numbered = [b for b in blocks if re.match(r'^\s*\d+\s*[.、．]', b['text'])]
+    if numbered:
+        return max(numbered, key=lambda b: b['width'])
+    return None
+
+
 def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = None) -> list:
     """2D cluster option cells; row-major numbering A,B,C..."""
     if blocks is None:
@@ -180,13 +197,11 @@ def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = Non
             continue
         kept.append(b)
 
-    # Drop the stem by its leading question number ("3." / "12、") wherever it
-    # sits. Guessing by "topmost block" broke as soon as a timer appeared above
-    # the stem; the old widest-block fallback could also delete a long option.
+    # Drop the stem. Prefer the trailing "(1分)" score marker — an app UI token
+    # that options do not carry — and fall back to the leading question number.
     if len(kept) > 1:
-        stems = [b for b in kept if re.match(r'^\s*\d+\s*[.、．]', b['text'])]
-        if stems:
-            stem = max(stems, key=lambda b: b['width'])
+        stem = find_stem(kept)
+        if stem is not None:
             kept = [b for b in kept if b is not stem]
 
     # Keep only the dominant left-aligned column when it clearly dominates.
