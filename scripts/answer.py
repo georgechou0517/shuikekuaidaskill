@@ -495,7 +495,11 @@ def cmd_record(args):
 
     rec = {
         'index': index,
-        'type': qtype,
+        # detect_type only reads on-screen tags; on review screens every question
+        # carries the same tag, so this is a hint, not a type. Real type is
+        # derived from answer count (see _kind_of).
+        'detect_hint': qtype,
+        'kind': '多选' if len(letters) > 1 else ('单选' if letters else None),
         'stem': stem,
         'options': [{'letter': c['letter'], 'text': (c.get('text') or '').strip()}
                     for c in cells],
@@ -532,9 +536,29 @@ def cmd_record(args):
     }, ensure_ascii=False, indent=2))
 
 
+def _kind_of(rec: dict) -> str:
+    """Single/multi derived from how many answer letters there are.
+
+    NOT from detect_type: on review screens the app prints one type tag for the
+    whole paper (e.g. "A1型题" on all 100 questions), so detect_type returns its
+    default 'single' for genuinely multi-answer questions too. Measured: 5
+    questions with answers like ACDE were all labelled 'single'. Counting letters
+    is the only reliable signal here.
+    """
+    n = len([x for x in (rec.get('answer_letters') or []) if x])
+    if n > 1:
+        return '多选'
+    if n == 1:
+        return '单选'
+    return ''
+
+
 def _txt_block(rec: dict) -> str:
-    lines = [f"#{rec['index']}  [{rec['type']}]" if rec.get('index') else f"[{rec['type']}]",
-             f"题干：{rec['stem']}"]
+    kind = _kind_of(rec)
+    head = f"#{rec['index']}" if rec.get('index') else "[-]"
+    if kind:
+        head += f"  [{kind}]"
+    lines = [head, f"题干：{rec['stem']}"]
     for o in rec['options']:
         lines.append(f"  {o['letter']}. {o['text']}")
     ans = rec.get('answer_text') or '(未记录)'
@@ -566,7 +590,10 @@ def _build_pdf(out: Path, jsonl: Path, pages: Path, args):
         canvas.paste(im, (0, 0))
         d = ImageDraw.Draw(canvas)
         letters = ''.join(rec.get('answer_letters') or [])
-        head = f"#{rec.get('index') or '?'}  {rec.get('type', '')}"
+        kind = _kind_of(rec)
+        head = f"#{rec.get('index') or '?'}"
+        if kind:
+            head += f"  {kind}"
         d.text((16, im.height + 8), head, fill='black', font=font)
         if rec.get('answer_text'):
             d.text((16, im.height + 56), f"答案 {letters}：{rec['answer_text']}",
@@ -706,7 +733,8 @@ def cmd_review(args):
             missed += 1
         rec = {
             'index': index,
-            'type': qtype,
+            'detect_hint': qtype,
+            'kind': '多选' if len(letters or '') > 1 else ('单选' if letters else None),
             'stem': _stem_text(blocks),
             'options': [{'letter': c['letter'], 'text': (c.get('text') or '').strip()}
                         for c in cells],
@@ -754,6 +782,154 @@ def cmd_review(args):
         'sample': records[:3],
         'hint': None if not missed else
         'some pages had no 正确答案 pattern; check `sample` for the real layout',
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_ui(args):
+    """Dump clickable widgets + on-screen text so the model can reason about
+    navigation on an unseen app.
+
+    No keyword guessing here: fixed entry lists ("查看答案"/"查看解析") only cover
+    the apps they were written for. This hands over the raw material — widget
+    text, content-desc, resource-id, bounds, checked state — plus OCR lines, and
+    lets the model decide what to tap. Pair with `tap` then re-run `ui`/`inspect`
+    to confirm the screen actually changed.
+    """
+    root_doc, serial, d = get_device(args.vmindex)
+    import xml.etree.ElementTree as ET
+    nodes, err = [], None
+    try:
+        troot = ET.fromstring(d.dump_hierarchy())
+        for n in troot.iter('node'):
+            if n.get('clickable') != 'true':
+                continue
+            m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', '') or '')
+            if not m:
+                continue
+            x0, y0, x1, y1 = map(int, m.groups())
+            nodes.append({
+                'class': (n.get('class') or '').split('.')[-1],
+                'resource_id': (n.get('resource-id') or '').split('/')[-1],
+                'text': (n.get('text') or '').strip(),
+                'desc': (n.get('content-desc') or '').strip(),
+                'bounds': [x0, y0, x1, y1],
+                'center': [(x0 + x1) // 2, (y0 + y1) // 2],
+                'checkable': n.get('checkable') == 'true',
+                'checked': n.get('checked') == 'true',
+            })
+    except Exception as e:
+        err = f'{type(e).__name__}: {e}'
+
+    img = screenshot(d)
+    # Watermark fragments would look like navigation targets to the model.
+    blocks = detect.strip_watermarks(detect._ocr(img))
+    print(json.dumps({
+        'serial': serial,
+        'progress': dev.read_progress(d),
+        'is_quiz_page': detect.is_quiz_page(img, blocks),
+        'clickable': nodes,
+        'screen_text': [b['text'] for b in blocks],
+        'tree_error': err,
+        'hint': 'Decide the target from these; tap it with `tap --x .. --y ..`, '
+                'then re-run `ui` to confirm the screen changed.',
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_tap(args):
+    """Tap raw coordinates, then report what is on screen afterwards.
+
+    Needed when the target has no usable text (e.g. a score row that opens the
+    answer sheet). Deliberately dumb: the model picks the point from `ui`.
+    """
+    _, _, d = get_device(args.vmindex)
+    d.click(args.x, args.y)
+    time.sleep(args.delay)
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    print(json.dumps({
+        'tapped': [args.x, args.y],
+        'progress': dev.read_progress(d),
+        'is_quiz_page': detect.is_quiz_page(img, blocks),
+        'screen_text': [b['text'] for b in blocks][:40],
+    }, ensure_ascii=False, indent=2))
+
+
+NOISE_PREFIX = re.compile(r'^\s*(?:\d+\s*[，,、．.：:]|[A-Za-z]\s*[，,、．.：:])\s*')
+WATERMARK_HINTS = ('出版社', '音像', 'ISBN')
+
+
+def _lint_records(recs):
+    """Find the defects that actually showed up in practice.
+
+    Written from a real 100-question run: missing question numbers, options that
+    were really watermark fragments, options carrying a mangled letter prefix
+    ("3，+中度…" from "B."), and answers pointing at a letter that has no option.
+    """
+    issues = []
+    idxs = [r.get('index') for r in recs if r.get('index')]
+    if idxs:
+        for i in range(min(idxs), max(idxs) + 1):
+            if i not in idxs:
+                issues.append({'index': i, 'kind': 'missing_question',
+                               'detail': '该题号没有记录'})
+    seen = set()
+    for r in recs:
+        i = r.get('index')
+        if i in seen:
+            issues.append({'index': i, 'kind': 'duplicate', 'detail': '题号重复'})
+        seen.add(i)
+
+        stem = (r.get('stem') or '').strip()
+        if len(stem) < 4:
+            issues.append({'index': i, 'kind': 'short_stem',
+                           'detail': f'题干过短或为空: {stem!r}'})
+        opts = [o for o in (r.get('options') or []) if (o.get('text') or '').strip()]
+        if len(opts) < 4:
+            issues.append({'index': i, 'kind': 'few_options',
+                           'detail': f'有效选项只有 {len(opts)} 条'})
+        for o in opts:
+            t = o['text']
+            if any(w in t for w in WATERMARK_HINTS) or (
+                    re.fullmatch(r'[A-Za-z0-9/\-\. ]+', t) and len(re.sub(r'\D', '', t)) >= 6):
+                issues.append({'index': i, 'kind': 'watermark',
+                               'field': f"options.{o['letter']}", 'value': t[:40]})
+            elif NOISE_PREFIX.match(t):
+                issues.append({'index': i, 'kind': 'noisy_prefix',
+                               'field': f"options.{o['letter']}", 'value': t[:40],
+                               'suggest': NOISE_PREFIX.sub('', t)})
+
+        letters = [x for x in (r.get('answer_letters') or []) if x]
+        if not letters:
+            issues.append({'index': i, 'kind': 'no_answer', 'detail': '没有答案'})
+        else:
+            have = {o['letter'] for o in opts}
+            missing = [L for L in letters if L not in have]
+            if missing:
+                issues.append({'index': i, 'kind': 'answer_off_option',
+                               'detail': f'答案 {missing} 在选项里不存在'})
+    return issues
+
+
+def cmd_lint(args):
+    """Audit a recorded bank before the user trusts it."""
+    path = Path(args.out)
+    jsonl = path if path.suffix == '.jsonl' else path.with_suffix('.jsonl')
+    if not jsonl.exists():
+        raise RuntimeError(f'No records at {jsonl}')
+    recs = [json.loads(l) for l in jsonl.read_text(encoding='utf-8').splitlines() if l.strip()]
+    issues = _lint_records(recs)
+    counts = {}
+    for x in issues:
+        counts[x['kind']] = counts.get(x['kind'], 0) + 1
+    print(json.dumps({
+        'file': str(jsonl),
+        'records': len(recs),
+        'issue_count': len(issues),
+        'by_kind': counts,
+        'issues': issues[:args.limit],
+        'hint': 'Fix these with the model: fill missing questions via `record`, '
+                'drop watermark/noisy options, correct short stems by re-reading '
+                'the screenshot in <name>_pages/.',
     }, ensure_ascii=False, indent=2))
 
 
@@ -982,6 +1158,21 @@ def main():
     rec.add_argument('--type', default=None)
     rec.add_argument('--build', action='store_true', help='merge collected pages into PDF')
     rec.set_defaults(func=cmd_record)
+
+    ui = sub.add_parser('ui',
+                        help='dump clickable widgets + text so the model can route')
+    ui.set_defaults(func=cmd_ui)
+
+    tp = sub.add_parser('tap', help='tap raw coordinates, then report the screen')
+    tp.add_argument('--x', type=int, required=True)
+    tp.add_argument('--y', type=int, required=True)
+    tp.add_argument('--delay', type=float, default=1.0)
+    tp.set_defaults(func=cmd_tap)
+
+    lt = sub.add_parser('lint', help='audit a recorded bank for defects')
+    lt.add_argument('--out', required=True, help='bank.jsonl / bank.txt / bank.pdf')
+    lt.add_argument('--limit', type=int, default=40)
+    lt.set_defaults(func=cmd_lint)
 
     sc = sub.add_parser('scan',
                         help='walk the paper, stop at the first BLANK question '

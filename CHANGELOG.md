@@ -53,10 +53,25 @@
 - **答案统一存选项文字**，不只存字母（选项顺序一变字母无意义）。
 - 中文字体按 `msyh.ttc → simhei.ttf → simsun.ttc` 回退，实测加载到 msyh。
 
+### 记录后的自检与智能导航
+
+- **`answer.py lint`**：审计已记录的题库，按 `kind` 报告缺陷——`missing_question`（题号缺口）、`duplicate`、
+  `short_stem`、`few_options`、`watermark`（水印被当选项）、`noisy_prefix`（`3，+中度…` 实为 `B.`，带 `suggest`）、
+  `no_answer`、`answer_off_option`。SKILL 要求 AI 逐项修复后才交付。
+- **`answer.py ui`**：列出全部可点控件的 `class` / `resource_id` / `text` / `desc` / `bounds` / `center` / `checked`
+  以及过滤后的屏幕文字，供 AI 自行推断入口，**不再依赖固定关键词表**。屏幕文字已过 `strip_watermarks`，
+  否则水印会像导航目标一样干扰判断。
+- **`answer.py tap --x --y`**：按坐标点击并回报新屏幕。用于没有文字的目标（如成绩行 `layoutRoot`）。
+- SKILL 新增「进入答案界面：先侦察，再决策」三步法（侦察 → 判断 → 执行确认），最多试 3 个候选，
+  试不通就**问用户**；并明确禁止点「进入答题 / 重新答题 / 开始考试」（可能重置答卷）。
+- **题型不再取页面标记**：`type` 改名 `detect_hint`（仅推测），新增 `kind` 由**答案字母个数**派生。
+  实测铁证：100 题里 5 道多选（答案 ACDE / ABDE）全被 `detect_type` 标成 `single`，
+  因为答案页整卷只印一个 `A1型题` 标签。PDF/TXT 标题已改为 `#96 [多选]` 这种形式。
+
 ### 自动刷分模式
 
 - 第一遍作答时用 `record` 记下题干/选项/本次答案；`submit` 交卷后 `score` 读取分数。
-- **分支 I**：`review` —— 在结果页找「查看答案/查看解析/试题解析…」入口（控件树优先），确认进入答案页后逐页抓 `正确答案：X`，写入 jsonl；无入口返回 `supported: false`。
+- **分支 I**：先用 `ui` + `tap` 侦察入口进入答案页，再 `review` 逐页抓 `正确答案：X`（已在答案页则直接开抓）；无入口返回 `supported: false`。
 - **分支 II**：无标准答案时按分数锁可疑题 → 重新查证 → `goto 1` 回到首题，只改可疑题。
 - 答案解析正则支持 `正确答案/参考答案/标准答案/答案：`，用 `(?<!我的)` 避开「我的答案」；字母串统一清洗（`A、C` → `AC`）。
 - **每次重答/二次交卷前都必须再询问用户**。
