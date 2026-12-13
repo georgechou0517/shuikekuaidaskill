@@ -470,7 +470,9 @@ def cmd_record(args):
     jsonl, pages = _record_paths(out)
 
     if args.build:
-        return _build_pdf(out, jsonl, pages, args)
+        info = _build_pdf(out, jsonl, pages, args)
+        print(json.dumps(info, ensure_ascii=False))
+        return
 
     root, serial, d = get_device(args.vmindex)
     img = screenshot(d)
@@ -574,8 +576,8 @@ def _build_pdf(out: Path, jsonl: Path, pages: Path, args):
         raise RuntimeError('No page images found; record with --mode pdf first.')
     out.parent.mkdir(parents=True, exist_ok=True)
     frames[0].save(out, 'PDF', save_all=True, append_images=frames[1:], resolution=150)
-    print(json.dumps({'pdf': str(out), 'pages': len(frames),
-                      'size_kb': round(out.stat().st_size / 1024)}, ensure_ascii=False))
+    return {'pdf': str(out), 'pages': len(frames),
+            'size_kb': round(out.stat().st_size / 1024)}
 
 
 CORRECT_PAT = re.compile(
@@ -636,74 +638,122 @@ def cmd_goto(args):
 
 
 def cmd_review(args):
-    """After submitting, open the answer-review screen and record correct answers.
+    """Record correct answers from the answer-review screen.
 
-    Many papers expose a "查看答案/解析" entry once submitted. We click it (tree
-    first), confirm we actually landed on a review screen, then walk the pages
-    and read `正确答案：X` for each. Reports `supported: false` when there is no
-    such entry — the caller then falls back to the score-based strategy.
+    Works whether or not we are already there: if the page shows 正确答案 we start
+    straight away, otherwise we hunt for the entry (查看答案/查看解析/查看答案详情…)
+    with the control tree first and OCR second. Every page is stored the same way
+    `record` stores questions — screenshot + JSONL — so `_build_pdf`/`_txt_block`
+    can turn the run into a PDF or a text bank.
+
+    Reports `supported: false` when no review entry exists; the caller then falls
+    back to the score-based strategy.
     """
-    out = Path(args.out) if args.out else None
+    pdf_path = Path(args.pdf) if args.pdf else None
+    txt_path = Path(args.txt) if args.txt else None
+    base = pdf_path or txt_path or (Path(args.out) if args.out else None)
+    out = base
+    jsonl = pages = None
+    if out:
+        jsonl, pages = _record_paths(out)
+        pages.mkdir(parents=True, exist_ok=True)
+
     _, _, d = get_device(args.vmindex)
-
-    hit = {'via': 'none'}
-    for kw in REVIEW_KEYWORDS:
-        hit = dev.click_button(d, (kw,))
-        if hit['via'] != 'none':
-            break
-    time.sleep(args.delay)
-
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    blocks = detect.strip_watermarks(detect._ocr(img))
     text = ' '.join(b['text'] for b in blocks)
-    landed = ('答案' in text) or ('解析' in text) or ('正确' in text)
-    if hit['via'] == 'none' or not landed:
-        print(json.dumps({
-            'supported': False,
-            'entry_clicked': hit,
-            'view_text': text[:200],
-            'hint': 'no answer-review entry found; use the score-based strategy '
-                    '(mark suspects, search again, retake)',
-        }, ensure_ascii=False, indent=2))
-        return
+
+    entry = {'via': 'already-there'}
+    if '正确答案' not in text:
+        entry = {'via': 'none'}
+        for kw in REVIEW_KEYWORDS:
+            hit = dev.click_button(d, (kw,))
+            if hit['via'] != 'none':
+                entry = hit
+                break
+        time.sleep(args.delay)
+        img = screenshot(d)
+        blocks = detect.strip_watermarks(detect._ocr(img))
+        text = ' '.join(b['text'] for b in blocks)
+        if '正确答案' not in text:
+            print(json.dumps({
+                'supported': False,
+                'entry_clicked': entry,
+                'view_text': text[:200],
+                'hint': 'no answer-review entry / page; use the score-based strategy',
+            }, ensure_ascii=False, indent=2))
+            return
 
     records, missed = [], 0
     for _ in range(args.limit):
-        img = screenshot(d)
-        blocks = detect._ocr(img)
+        blocks = detect.strip_watermarks(detect._ocr(img))
         page_text = ' '.join(b['text'] for b in blocks)
         m = CORRECT_PAT.search(page_text)
-        prog = dev.read_progress(d)
         letters = _letters_only(m.group(1)) if m else None
         if letters == '':
             letters = None
-        records.append({
-            'index': prog[0] if prog else None,
-            'correct_letters': letters,
-            'sample': page_text[:120],
-        })
+        prog = dev.read_progress(d)
+        index = prog[0] if prog else None
+
+        qtype = detect.detect_type(img, blocks)['type']
+        cells, _src = _option_cells(d, img, blocks, args.count)
+        by_letter = {c['letter']: c for c in cells}
+        correct_text = ' / '.join(
+            (by_letter.get(L, {}).get('text') or '').strip() for L in (letters or '')
+        ).strip(' /')
+
         if not letters:
             missed += 1
+        rec = {
+            'index': index,
+            'type': qtype,
+            'stem': _stem_text(blocks),
+            'options': [{'letter': c['letter'], 'text': (c.get('text') or '').strip()}
+                        for c in cells],
+            'answer_letters': list(letters or ''),
+            'answer_text': correct_text,
+            'ts': int(time.time()),
+        }
+        if pages:
+            name = f'{(index or len(records) + 1):04d}.png'
+            img.save(pages / name)
+            rec['page'] = name
+            with jsonl.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        records.append(rec)
+
         nxt = dev.click_button(d, ('下一题', '下一页'))
-        if nxt['via'] == 'none':
+        if nxt['via'] == 'none' or (index and args.limit == 1):
             break
         time.sleep(args.delay)
+        img = screenshot(d)
+        if not detect._ocr(img):
+            break
 
-    if out:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with out.open('a', encoding='utf-8') as f:
+    if txt_path:
+        txt_path.parent.mkdir(parents=True, exist_ok=True)
+        with txt_path.open('a', encoding='utf-8') as f:
             for r in records:
-                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+                f.write(_txt_block(r))
+    pdf_info = None
+    if pdf_path and jsonl.exists():
+        try:
+            pdf_info = _build_pdf(pdf_path, jsonl, pages, args)
+        except Exception as e:
+            pdf_info = {'error': f'{type(e).__name__}: {e}'}
 
     print(json.dumps({
         'supported': True,
-        'entry_clicked': hit,
-        'pages': len(records),
+        'entry': entry,
+        'pages_read': len(records),
         'unparsed': missed,
-        'records': records[:20],
-        'saved': str(out) if out else None,
+        'jsonl': str(jsonl) if jsonl else None,
+        'pdf': str(pdf_path) if pdf_path else None,
+        'txt': str(txt_path) if txt_path else None,
+        'pdf_build': pdf_info,
+        'sample': records[:3],
         'hint': None if not missed else
-        'some pages had no "正确答案" pattern; verify layout or parse manually',
+        'some pages had no 正确答案 pattern; check `sample` for the real layout',
     }, ensure_ascii=False, indent=2))
 
 
@@ -958,10 +1008,13 @@ def main():
     gt.set_defaults(func=cmd_goto)
 
     rv = sub.add_parser('review',
-                        help='after submit: open answer view and record correct answers')
-    rv.add_argument('--out', default=None, help='append records to this jsonl')
+                        help='read correct answers from the review screen -> pdf/txt')
+    rv.add_argument('--out', default=None, help='base path for jsonl (optional)')
+    rv.add_argument('--pdf', default=None, help='write a PDF answer bank here')
+    rv.add_argument('--txt', default=None, help='write a txt answer bank here')
+    rv.add_argument('--count', type=int, default=6)
     rv.add_argument('--limit', type=int, default=120)
-    rv.add_argument('--delay', type=float, default=1.0)
+    rv.add_argument('--delay', type=float, default=0.8)
     rv.set_defaults(func=cmd_review)
 
     args = p.parse_args()

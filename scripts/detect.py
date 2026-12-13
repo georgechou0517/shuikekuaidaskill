@@ -163,6 +163,48 @@ def _dominant_column(blocks: list, tol: int = 50) -> list:
     return best
 
 
+def strip_watermarks(blocks: list) -> list:
+    """Drop diagonal watermark text so it is not mistaken for option text.
+
+    Review screens often print a publisher name or a student id diagonally across
+    the page. Measured on 人卫: watermarks score 0.78–0.91 confidence while real
+    options score 0.83–0.92 — confidence cannot separate them. What does:
+
+      * a publisher/watermark phrase (出版社 / 音像);
+      * an alphanumeric id containing 4+ digits (`202315171446`, `xy2023...`);
+      * any short string repeated 3+ times on the same page.
+
+    A real option is a long Chinese phrase and never repeats, so these rules are
+    safe. Apply only where watermarks are expected (review screens), not to the
+    global OCR path.
+    """
+    from collections import Counter
+    cnt = Counter(b['text'] for b in blocks)
+
+    def is_wm(t: str) -> bool:
+        if '出版社' in t or '音像' in t:
+            return True
+        if re.fullmatch(r'[A-Za-z0-9/\-\. ]+', t) and len(re.sub(r'\D', '', t)) >= 4:
+            return True
+        return cnt[t] >= 3 and len(t.replace(' ', '')) <= 24
+
+    # Diagonal watermarks get cut into fragments by OCR ("（民卫生" out of
+    # "人民卫生电子音像出版社"); a fragment inherits the verdict of the full
+    # string it is contained in. A real option never is a substring of a
+    # watermark, so this stays safe.
+    wm_texts = [b['text'] for b in blocks if is_wm(b['text'])]
+    out = []
+    for b in blocks:
+        t = b['text']
+        if is_wm(t):
+            continue
+        bare = t.strip('（）()：:，,。. ')
+        if len(bare) >= 2 and any(bare in w for w in wm_texts):
+            continue
+        out.append(b)
+    return out
+
+
 def find_stem_blocks(blocks: list) -> list:
     """All header/stem blocks that must not be treated as options.
 
@@ -192,7 +234,11 @@ def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = Non
         # Drop anything outside the question area (status bar / bottom buttons).
         if not (150 * img_w / 1920 < b['y0'] < 980):
             continue
-        if b['x0'] <= img_w * 0.03:
+        # Drop anything pinned to the very edge (status icons, side rail). Kept
+        # tight (1.5%) because review screens print option text starting near
+        # x=51 — a 3% cut (57.6px) silently dropped one option and shifted every
+        # later letter by one. "正确答案：" sits at x≈25, so it is still excluded.
+        if b['x0'] <= img_w * 0.015:
             continue
         if '型题' in b['text']:
             continue
