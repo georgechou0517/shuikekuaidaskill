@@ -68,6 +68,23 @@
   实测铁证：100 题里 5 道多选（答案 ACDE / ABDE）全被 `detect_type` 标成 `single`，
   因为答案页整卷只印一个 `A1型题` 标签。PDF/TXT 标题已改为 `#96 [多选]` 这种形式。
 
+### 跨平台适配（答题卡 profile / 翻页三机制）
+
+- **答题卡识别明确降级为「人卫示例」**：颜色阈值与入口坐标只对 `com.pmph.irenwei` 成立，
+  换平台**不改代码**，改用 `--profile` 传一份 JSON（`entry_icon` / `entry_markers` / `colors` / `tolerance`）。
+  新增 `--dump-colors` 输出每格 RGB 与 distinct 颜色，供没有图像经验的模型照着写 profile。
+- 实测：同一份 profile（right/wrong/answered/blank 四色）复现内置结果 100 题 / 77 对 / 23 错。
+- **回顶修正**：答题卡会停在上次位置，只滑 3 次只拿到 23 格、6 次拿到 75 格；
+  改为最多 10 次并回读首格题号确认，实测恢复 100 题无缺号。
+- **翻页三机制** `advance()`：按钮 → 滑动手势（左滑下一题/右滑上一题）→ 方向键 `keyevent 22/21`，
+  以**题号变化**确认成功，点到按钮没翻页会继续试下一种。新增 `nav --dir next|prev`。
+- `now --next` 先读题号：变了说明 App 自动跳转（返回 `method: auto`），不再二次翻页；
+  `batch` / `goto` 同样走 `advance()`，无按钮平台无需额外参数。
+- **IMA 接入说明纠错**：连接器配置为 `https://ima.qq.com/mcp`（streamable-http），走**网页授权**，
+  **根本不存在申请 API key 这一步**。原文让用户去申请 key 是错的，已改为手把手四步：
+  问清有无账号/资料 → 装连接器 → 面板点「连接」+ 浏览器登录授权 → `get_knowledge_base_list` 验证，
+  并附「找不到 ima / 没弹浏览器 / 要我填 key / 扫码没反应 / 连上但空库」五种卡点对策。
+
 ### 自动刷分模式
 
 - 第一遍作答时用 `record` 记下题干/选项/本次答案；`submit` 交卷后 `score` 读取分数。

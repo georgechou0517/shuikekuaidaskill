@@ -646,21 +646,21 @@ def cmd_goto(args):
     if not start:
         raise RuntimeError('Progress not readable; open the paper first.')
     cur = start[0]
+    method = None
     for _ in range(args.max_steps):
         if cur == args.index:
-            print(json.dumps({'ok': True, 'index': cur, 'from': start[0]},
-                             ensure_ascii=False))
+            print(json.dumps({'ok': True, 'index': cur, 'from': start[0],
+                              'method': method}, ensure_ascii=False))
             return
-        btn = '上一题' if cur > args.index else '下一题'
-        hit = dev.click_button(d, (btn,))
-        if hit['via'] == 'none':
-            raise RuntimeError(f'{btn} not found; cannot reach {args.index} '
-                               f'(stuck at {cur})')
-        time.sleep(args.delay)
-        nxt = dev.read_progress(d)
-        if not nxt or nxt[0] == cur:
-            raise RuntimeError(f'stuck at {cur}: progress did not change')
-        cur = nxt[0]
+        direction = 'prev' if cur > args.index else 'next'
+        # First successful mechanism is reused for the rest of the walk: probing
+        # all three on every one of 100 pages would triple the runtime.
+        r = advance(d, direction, args.delay,
+                    allow=(method,) if method else ('button', 'swipe', 'key'))
+        if not r['ok']:
+            raise RuntimeError(f"cannot move {direction} from {cur}: {r.get('hint')}")
+        method = r.get('method')
+        cur = r['to'][0]
     raise RuntimeError(f'gave up after {args.max_steps} steps (at {cur})')
 
 
@@ -1069,38 +1069,120 @@ def _number_cells(cells, blocks, start=1):
     return ordered
 
 
+def _load_profile(path):
+    """Read a platform profile describing a card screen.
+
+    Deliberately JSON, not Python: adapting to a new app must not require writing
+    code. Everything that differs between platforms — where the card entry is,
+    what the colours mean, how many columns — lives here.
+    """
+    p = json.loads(Path(path).read_text(encoding='utf-8'))
+    p.setdefault('entry_icon', [1884, 82])
+    p.setdefault('entry_markers', list(CARD_MARKERS))
+    p.setdefault('tolerance', 40)
+    p.setdefault('colors', {})
+    p.setdefault('columns', 5)
+    return p
+
+
+def _classify_by_profile(rgb, colors, tol):
+    """Nearest reference colour within `tol` (Euclidean, per channel)."""
+    best, bd = 'unknown', tol
+    for status, refs in colors.items():
+        for ref in (refs if isinstance(refs, list) and refs and isinstance(refs[0], list)
+                    else [refs]):
+            d = sum((float(a) - float(b)) ** 2 for a, b in zip(rgb, ref)) ** 0.5
+            if d <= bd:
+                bd, best = d, status
+    return best
+
+
 def cmd_card(args):
     """Read the answer card: which questions are right / wrong / blank.
 
-    Much faster and far more reliable than walking every page with `scan`: the
-    card is one screen, and colour tells state directly. Also works after
-    submitting (right/wrong become visible once the paper is graded).
+    ---------------------------------------------------------------- 中文说明
+    ⚠️ 内置的颜色与入口坐标是**人卫 App 的实测值**（见 platforms/人卫.md），
+    只作**示例**。换平台不要改这个文件里的常量，改用 `--profile` 传一份 JSON：
 
-    Reports only by default. `--jump first-wrong|first-blank|N` taps that cell to
-    navigate there, then leaves confirmation to the caller.
+        {
+          "platform": "某平台",
+          "entry_icon": [1884, 82],          // 打开答题卡的图标坐标
+          "entry_markers": ["题目列表"],      // 出现这些字说明已经打开了
+          "columns": 5,                       // 网格列数（只影响可读性）
+          "tolerance": 40,                    // 颜色容差
+          "colors": {                         // 每种状态的参考 RGB，可多给几个
+            "right":    [[93,195,136]],
+            "wrong":    [[232,115,74]],
+            "answered": [[91,141,239]],
+            "blank":    [[204,204,204]]
+          }
+        }
+
+    不知道颜色就先用 `card --dump-colors` 把每格的 RGB 打出来，对着截图判断。
+    ----------------------------------------------------------------
     """
+    profile = _load_profile(args.profile) if args.profile else None
+    entry_x, entry_y = (profile['entry_icon'] if profile else (args.icon_x, args.icon_y))
+    markers = profile['entry_markers'] if profile else CARD_MARKERS
+
     _, _, d = get_device(args.vmindex)
     img = screenshot(d)
     text = ' '.join(b['text'] for b in detect._ocr(img))
-    opened = False
-    if not any(k in text for k in CARD_MARKERS):
-        # Card is a top-right titlebar icon on 人卫; try both, keeping whichever
-        # actually changes the screen into the grid.
-        for x, y in ((args.icon_x, args.icon_y), (1884, 82), (1831, 82)):
+    if not any(k in text for k in markers):
+        opened = False
+        for x, y in ((entry_x, entry_y), (1884, 82), (1831, 82)):
             d.click(x, y)
             time.sleep(args.delay)
             img = screenshot(d)
             text = ' '.join(b['text'] for b in detect._ocr(img))
-            if any(k in text for k in CARD_MARKERS):
+            if any(k in text for k in markers):
                 opened = True
                 break
         if not opened:
-            raise RuntimeError('答题卡没有打开：界面里没有「题目列表/已答/未答」等字样。'
-                               '可能这个平台没有答题卡，或用 `ui` 找入口后点开再重试。')
+            raise RuntimeError(
+                '答题卡没有打开：界面里没有 ' + ' / '.join(markers) + ' 这些字样。\n'
+                '可能这个平台没有答题卡，或入口不在默认坐标。'
+                '先用 `ui` 找入口、`tap` 点开，再回到这里重试；'
+                '或者按 --dump-colors 的说明做一份 profile。')
 
-    cells = _number_cells(_find_card_cells(img), detect._ocr(img), 1)
-    if not cells:
+    # Numbering only starts at 1 if the grid is at the top. A card reopens where
+    # it was left (and may already be open), so always scroll up first. A 100
+    # question card is ~20 rows ≈ 2500px, and one swipe moves ~600px, so keep
+    # swiping until the first row really is question 1 (measured: 3 swipes left
+    # 23 cells, 6 swipes left 75 — must be enough to reach the top, not a guess).
+    if not args.dump_colors:
+        for _ in range(10):
+            d.swipe(960, 280, 960, 940, 0.2)
+            time.sleep(0.22)
+        img = screenshot(d)
+        probe = _number_cells(_find_card_cells(img), detect._ocr(img), 1)
+        if probe and probe[0].get('index', 1) > 1:
+            # still not at the top: nudge further and take a second look
+            for _ in range(6):
+                d.swipe(960, 280, 960, 940, 0.2)
+                time.sleep(0.22)
+            img = screenshot(d)
+
+    raw_cells = _find_card_cells(img)
+    if not raw_cells:
         raise RuntimeError('没找到题号方块；把截图存下来看看（--keep）。')
+
+    if args.dump_colors:
+        print(json.dumps({
+            'mode': 'dump-colors',
+            'hint': '对截图判断每格该算哪种状态，再把 RGB 写进 profile.colors',
+            'cells': [{'center': c['center'], 'rgb': c['rgb']} for c in raw_cells],
+            'distinct': sorted({tuple(c['rgb']) for c in raw_cells}),
+        }, ensure_ascii=False, indent=2))
+        if args.keep:
+            img.save(args.keep)
+        return
+
+    for c in raw_cells:
+        c['status'] = (_classify_by_profile(c['rgb'], profile['colors'], profile['tolerance'])
+                       if profile else _classify_block(c['rgb']))
+
+    cells = _number_cells(raw_cells, detect._ocr(img), 1)
 
     # A card is a scrolling grid: one screen holds ~30 questions, so sweep until
     # the numbers stop growing. Each sweep is numbered from the last collected
@@ -1113,7 +1195,12 @@ def cmd_card(args):
         d.swipe(960, 800, 960, 260, 0.25)
         time.sleep(args.delay)
         img = screenshot(d)
-        got = _number_cells(_find_card_cells(img), detect._ocr(img), start)
+        got = _find_card_cells(img)
+        for c in got:
+            c['status'] = (_classify_by_profile(c['rgb'], profile['colors'],
+                                                profile['tolerance'])
+                           if profile else _classify_block(c['rgb']))
+        got = _number_cells(got, detect._ocr(img), start)
         for c in got:
             collected.setdefault(c['index'], c)
         sweeps += 1
@@ -1238,6 +1325,65 @@ def cmd_scan(args):
     }, ensure_ascii=False, indent=2))
 
 
+NAV_KEY = {'next': 22, 'prev': 21}      # KEYCODE_DPAD_RIGHT / DPAD_LEFT
+NAV_SWIPE = {'next': (1700, 540, 300, 540),   # finger moves left  -> next page
+             'prev': (300, 540, 1700, 540)}   # finger moves right -> previous page
+NAV_TEXT = {'next': ('下一题', '下一页', '下一'), 'prev': ('上一题', '上一页', '上一')}
+
+
+def _progress_moved(d, before):
+    now = dev.read_progress(d)
+    return bool(before and now and now[0] != before[0]), now
+
+
+def advance(d, direction='next', delay=0.8, allow=('button', 'swipe', 'key')):
+    """Move one question, however this app happens to do it.
+
+    Three patterns exist and a single skill must cover all of them:
+      * a 下一题 button (人卫, most apps);
+      * nothing at all — picking an option auto-advances (that case is handled
+        by the caller checking progress first, before calling this);
+      * swipe / arrow key only (some apps wire 左滑 to next, or listen for the
+        Android DPAD keys).
+
+    Tries each in order and confirms by watching the question number, so a method
+    that "works" but lands on the same page is rejected. Returns what happened so
+    the caller can log which mechanism this platform uses.
+    """
+    before = dev.read_progress(d)
+    tried = []
+    for method in allow:
+        if method == 'button':
+            hit = dev.click_button(d, NAV_TEXT[direction])
+            tried.append({'method': 'button', 'via': hit.get('via')})
+            if hit.get('via') == 'none':
+                continue
+        elif method == 'swipe':
+            x1, y1, x2, y2 = NAV_SWIPE[direction]
+            d.swipe(x1, y1, x2, y2, 0.15)
+            tried.append({'method': 'swipe'})
+        else:
+            d.shell(f'input keyevent {NAV_KEY[direction]}')
+            tried.append({'method': 'keyevent'})
+        time.sleep(delay)
+        moved, after = _progress_moved(d, before)
+        if moved:
+            return {'ok': True, 'method': method, 'from': before, 'to': after,
+                    'tried': tried}
+    moved, after = _progress_moved(d, before)
+    return {'ok': False, 'method': None, 'from': before, 'to': after,
+            'tried': tried,
+            'hint': 'three mechanisms all failed to change the question number; '
+                    'ask the user which gesture this app uses'}
+
+
+def cmd_nav(args):
+    """Explicit one-step navigation (useful when the app has no on-screen button)."""
+    _, _, d = get_device(args.vmindex)
+    allow = args.allow.split(',') if args.allow else ('button', 'swipe', 'key')
+    print(json.dumps(advance(d, args.dir, args.delay, allow), ensure_ascii=False, indent=2))
+
+
 def cmd_now(args):
     root, serial, d = get_device(args.vmindex)
     img = screenshot(d)
@@ -1247,6 +1393,7 @@ def cmd_now(args):
                            'Open a question first, then retry.')
     qtype = args.type or detect.detect_type(img, blocks)['type']
     action = parse_answer(args.answer, qtype)
+    progress_before = dev.read_progress(d)
     result = {
         'serial': serial, 'detected_type': qtype,
         'answer': args.answer, 'action': action,
@@ -1259,10 +1406,15 @@ def cmd_now(args):
     # cycle per question when driving a long list one item at a time.
     if getattr(args, 'next', False):
         time.sleep(0.3)
-        nxt = dev.click_button(d, ('下一题',))
-        result['next'] = nxt
-        time.sleep(getattr(args, 'delay', 1.2))
-        result['progress'] = dev.read_progress(d)
+        # Pattern A: the app advances by itself once an option is chosen. Tapping
+        # "下一题" here would skip a question, so check the number first.
+        moved, cur = _progress_moved(d, progress_before)
+        if moved:
+            result['next'] = {'ok': True, 'method': 'auto', 'to': cur}
+            result['progress'] = cur
+        else:
+            result['next'] = advance(d, 'next', getattr(args, 'delay', 1.2))
+            result['progress'] = dev.read_progress(d)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
@@ -1414,6 +1566,10 @@ def main():
                     help='swipe through the whole card (more than one screen)')
     cd.add_argument('--max-sweeps', type=int, default=12)
     cd.add_argument('--keep', default=None, help='save the card screenshot')
+    cd.add_argument('--profile', default=None,
+                    help='platform profile JSON (entry icon / colours / markers)')
+    cd.add_argument('--dump-colors', action='store_true',
+                    help='print each cell RGB so you can build a profile')
     cd.set_defaults(func=cmd_card)
 
     sc = sub.add_parser('scan',
@@ -1429,6 +1585,13 @@ def main():
     su.add_argument('--delay', type=float, default=1.0)
     su.add_argument('--after', help='optional path to save post-submit screenshot')
     su.set_defaults(func=cmd_submit)
+
+    nv = sub.add_parser('nav', help='move one question: button -> swipe -> arrow key')
+    nv.add_argument('--dir', choices=('next', 'prev'), default='next')
+    nv.add_argument('--allow', default='',
+                    help='restrict methods, e.g. "swipe" or "button,swipe"')
+    nv.add_argument('--delay', type=float, default=0.8)
+    nv.set_defaults(func=cmd_nav)
 
     sco = sub.add_parser('score', help='read the score after submitting')
     sco.add_argument('--keep', default=None, help='save screenshot here')
