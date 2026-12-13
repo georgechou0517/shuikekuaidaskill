@@ -8,6 +8,34 @@
 
 ---
 
+## v26.12.3 — 2026 年 12 月（第 3 次更新）
+
+### 第二轮审查（死代码 / bug）
+
+- **`_multi_upper()` 在 3 个选项时会全选**：`min(n,3)` 对 n=3 返回 3，正好等于"全选"，
+  既违反"绝不全选"的规则，又是蒙题里最容易看穿的答案。改为 2→2 / 3→2 / 4→3 / 5→4 / 6→4。
+- **`figure` 不带参数直接崩**：`--detect` 与 `--save` 都不给时会走到 `Path(None)`，报 TypeError
+  而不是告诉用户该用哪个。改为入口即校验。
+- **PDF 附图失败被静默吞掉**：`except Exception: pass` 会让用户以为题图已进 PDF。改为收集
+  `figure_errors` 并在返回里给出。
+- `cmd_guess` 的 `chosen_idx = trial` 依赖循环变量存活（`random.sample` 抛异常时会 NameError），
+  补 `trial = []` 初始化。
+- 更新提示示例自洽性：`latest` 是 26.12.4 但 `sources` 里没有任何源报 26.12.4，AI 会判断矛盾。
+  示例已改为 gitee 返回 26.12.4。
+
+### 版本号
+
+- `SKILL.md` frontmatter `version: v26.12.3`；README 页脚同步；
+  SKILL/README 里"发现新版本"的示例统一为 26.12.3 → 26.12.4。
+
+### 复查结论
+
+- 静态分析：无死函数（`cb`/`fetch` 是注册回调）、无未使用参数、无未被引用的模块常量。
+- 运行期：`lint` 对 100 题数据仍只报 1 处 `noisy_prefix`；`guess`/`figure` 在非答题页正确拒绝。
+- 本轮未实测：`guess` 的判断题分支（测试时 MuMu 停在 App 首页），逻辑为
+  `random.choice(['正确','错误'])`，判断题仅两选项故不设去重。
+
+
 ## v26.12.2 — 2026 年 12 月（第 2 次更新）
 
 首次以 v26.12.1 推送（截至 commit `9cbf0ac`）之后的全部更新。

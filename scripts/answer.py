@@ -581,6 +581,7 @@ def _build_pdf(out: Path, jsonl: Path, pages: Path):
         raise RuntimeError(f'No records at {jsonl}')
     recs = [json.loads(l) for l in jsonl.read_text(encoding='utf-8').splitlines() if l.strip()]
     frames = []
+    fig_errors = []
     font = _record_font(34)
     for rec in recs:
         p = pages / rec.get('page', '')
@@ -622,13 +623,16 @@ def _build_pdf(out: Path, jsonl: Path, pages: Path):
                     (16, fim.height + 14), f"#{rec.get('index') or '?'} 题图",
                     fill='black', font=font)
                 frames.append(cv)
-            except Exception:
-                pass
+            except Exception as e:
+                # Swallowing this silently would let the user believe the figure
+                # made it into the PDF; report it instead.
+                fig_errors.append({'index': rec.get('index'),
+                                   'error': f'{type(e).__name__}: {e}'})
     if not frames:
         raise RuntimeError('No page images found; record with --mode pdf first.')
     out.parent.mkdir(parents=True, exist_ok=True)
     frames[0].save(out, 'PDF', save_all=True, append_images=frames[1:], resolution=150)
-    return {'pdf': str(out), 'pages': len(frames),
+    return {'pdf': str(out), 'pages': len(frames), 'figure_errors': fig_errors or None,
             'size_kb': round(out.stat().st_size / 1024)}
 
 
@@ -1256,6 +1260,10 @@ def cmd_figure(args):
     Text-only models must NOT answer these questions: skip them, keep the paper
     unsubmitted, and report at the end.
     """
+    if not args.detect and not args.save:
+        raise RuntimeError('需要 --detect（只判断有没有图）或 --save <路径>（取大图）；'
+                           '两个都不给就没事可做。')
+
     _, serial, d = get_device(args.vmindex)
     img = screenshot(d)
     blocks = detect.strip_watermarks(detect._ocr(img))
@@ -1500,13 +1508,16 @@ GUESS_STATE = Path.home() / '.shuikekuaida_last_guess.json'
 def _multi_upper(n):
     """Upper bound for how many options to pick in a multi-choice question.
 
-    The rule of thumb users expect: 5 options → 2..4, 4 options → 2..3,
-    otherwise 2..4 capped below "select all" (picking everything is never right
-    and makes the pattern trivial to spot).
+    Never equals n (selecting everything is never the right answer and makes the
+    pattern trivial to spot) — except with only two options, where "pick 2" is the
+    sole way to answer at all. Measured bug this replaces: 3 options returned 3.
+      n=2 → 2   n=3 → 2   n=4 → 3   n=5 → 4   n=6 → 4
     """
     if n <= 2:
         return n
-    return min(n - 1, 4) if n >= 5 else min(n, 3)
+    if n >= 5:
+        return min(n - 1, 4)
+    return n - 1
 
 
 def cmd_guess(args):
@@ -1557,6 +1568,7 @@ def cmd_guess(args):
         lower = 2 if qtype == 'multi' else 1
         previous = (prev or {}).get('pick') or []
         chosen_idx = None
+        trial = []
         for _ in range(20):
             k = random.randint(lower, upper)
             trial = sorted(random.sample(range(n), k))
