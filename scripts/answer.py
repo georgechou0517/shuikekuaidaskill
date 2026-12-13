@@ -1249,11 +1249,19 @@ def _figure_region(img, blocks):
 
     The picture is embedded in rich text, so the control tree shows no ImageView
     at all (verified on 人卫: the stem row is a bare LinearLayout). It has to be
-    found in pixels: everything above the first option, minus the text boxes
-    themselves, minus near-white background — whatever is left with real area is
-    the image.
+    found in pixels: the stem area minus the text boxes minus near-white background.
 
-    Returns (x0, y0, x1, y1, area) or None.
+    Three failure modes fixed here, all measured on an A4-type question (73-76
+    shared stem, thumbnail trailing the sub-question line):
+
+    1. `top=150` started inside the page header, whose countdown clock is a solid
+       icon — bigger than a thin thumbnail, so it was returned as "the image".
+       Start from the first stem text block instead.
+    2. `bottom = first option centre - 35` clipped the thumbnail: the option row is
+       ~88px tall, so 35px only clears half of it. Use a full half-row.
+    3. A thumbnail of an ECG is a few faint 1px lines; connected components split
+       it into slivers well under the area floor. Dilate first to judge *where*,
+       then tighten back to the real pixels for the box.
     """
     import numpy as np
     import cv2
@@ -1261,32 +1269,78 @@ def _figure_region(img, blocks):
     arr = np.array(img.convert('RGB'))
     h, w = arr.shape[:2]
     opts = detect.locate_options(img, expected_count=6, blocks=blocks)
-    top = 150
-    # locate_options yields the row *centre* in 'y' and rows are ~70px tall, so
-    # the stem area ends half a row above the first option.
-    bottom = int(min([o['y'] for o in opts])) - 35 if opts else int(h * 0.5)
+    if not opts:
+        return None
+    # The option label sits ~16px below its row centre, and the row itself starts
+    # ~44px above it. Stopping 50px above the centre ate the bottom of a thumbnail
+    # trailing the stem line (measured: image ends at y=373, cut-off sat at 356).
+    bottom = int(min(o['y'] for o in opts)) - 30
+    # Only *wide* text counts as the stem start. The "76/100" counter at the top
+    # right is short, and taking it as the first line dragged `top` up into the
+    # page header, where the countdown clock is — a solid icon that outbid the
+    # faint thumbnail and got reported as the image.
+    stems = [b for b in blocks if 100 < b['y0'] < bottom
+             and (b['x1'] - b['x0']) > 300]
+    top = max(190, int(min(b['y0'] for b in stems)) - 8) if stems else 235
     if bottom <= top + 20:
         return None
 
-    mask = np.zeros((h, w), np.uint8)
-    mask[top:bottom, :] = 255
+    area = np.zeros((h, w), np.uint8)
+    area[top:bottom, :] = 255
     for b in blocks:                      # text is not the picture
-        cv2.rectangle(mask, (int(b['x0']) - 3, int(b['y0']) - 3),
+        cv2.rectangle(area, (int(b['x0']) - 3, int(b['y0']) - 3),
                       (int(b['x1']) + 3, int(b['y1']) + 3), 0, -1)
-    content = ((arr.max(axis=2) < 245)).astype(np.uint8) * 255
-    content[mask == 0] = 0
+    raw = ((arr.max(axis=2) < 245)).astype(np.uint8) * 255
+    raw[area == 0] = 0
 
-    n, _lab, stats, _c = cv2.connectedComponentsWithStats(content, 8)
-    best = None
+    # A thumbnail is not one blob. Measured on an ECG: its strokes fragment into
+    # a dozen pieces of 8-190px (the largest alone is 26x43, i.e. one spike), while
+    # a full-width 1px separator rule spans the row at y=314 with area 1868.
+    # So: drop hairlines and specks, then group the remaining fragments by position
+    # — dilating instead glued the rule and the fragments into one 1880px band.
+    n, _lab, stats, _c = cv2.connectedComponentsWithStats(raw, 8)
+    frags = []
     for i in range(1, n):
-        x, y, cw, ch, area = stats[i]
-        if area < 300 or cw < 15 or ch < 10:
+        x, y, cw, ch, a = stats[i]
+        if ch <= 2 or cw <= 2:            # separator rules / single-pixel noise
             continue
-        if area > (bottom - top) * w * 0.3:   # a full-bleed band, not a thumbnail
+        if a < 8:
             continue
-        if best is None or area > best[4]:
-            best = (int(x), int(y), int(x + cw), int(y + ch), int(area))
-    return best
+        frags.append([int(x), int(y), int(cw), int(ch), int(a)])
+    if not frags:
+        return None
+
+    frags.sort(key=lambda f: f[0])
+    groups = []
+    for f in frags:
+        merged = False
+        for g in groups:
+            x_overlap = f[0] - g['x1'] <= 40 and g['x0'] - (f[0] + f[2]) <= 40
+            y_overlap = not (f[1] + f[3] < g['y0'] - 22 or f[1] > g['y1'] + 22)
+            if x_overlap and y_overlap:
+                g['x0'] = min(g['x0'], f[0]); g['x1'] = max(g['x1'], f[0] + f[2])
+                g['y0'] = min(g['y0'], f[1]); g['y1'] = max(g['y1'], f[1] + f[3])
+                g['px'] += f[4]
+                merged = True
+                break
+        if not merged:
+            groups.append({'x0': f[0], 'x1': f[0] + f[2],
+                           'y0': f[1], 'y1': f[1] + f[3], 'px': f[4]})
+
+    best = None
+    for g in groups:
+        gw, gh = g['x1'] - g['x0'], g['y1'] - g['y0']
+        if gw < 20 or gh < 12:
+            continue
+        if gw > w * 0.55 or gh > (bottom - top) * 0.85:
+            continue
+        if g['px'] < 100:
+            continue
+        if best is None or g['px'] > best['px']:
+            best = g
+    if best is None:
+        return None
+    return (best['x0'], best['y0'], best['x1'], best['y1'], best['px'])
 
 
 def _figure_back(d):
@@ -1418,11 +1472,25 @@ def cmd_figure(args):
 
     # --- capture the full-size image ---
     d.click(cx, cy)
-    time.sleep(args.delay)
+    # The viewer needs a moment to load: a fixed 1.5s wait regularly captured the
+    # frame *before* the switch, so a tap that had worked was reported as failed.
+    # Poll instead — the question counter disappears the moment the viewer opens,
+    # and reading it costs far less than a full OCR pass.
     full = screenshot(d)
-    # A viewer screen has no question text; that is the reliable signal that the
-    # tap actually opened the picture (coordinates can land on the stem instead).
-    opened = not detect.is_quiz_page(full, detect._ocr(full))
+    opened = False
+    for i in range(8):
+        time.sleep(0.5)
+        if dev.read_progress(d) is None:
+            full = screenshot(d)
+            opened = not detect.is_quiz_page(full, detect._ocr(full))
+            if opened:
+                break
+            continue
+        if i >= 3:                       # no counter change after ~2s: verify by OCR
+            full = screenshot(d)
+            if not detect.is_quiz_page(full, detect._ocr(full)):
+                opened = True
+                break
     if not opened:
         result['opened'] = False
         result['hint'] = ('点了缩略图但没进入大图（可能坐标偏了）。'
