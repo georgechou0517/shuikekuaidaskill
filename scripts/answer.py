@@ -933,6 +933,234 @@ def cmd_lint(args):
     }, ensure_ascii=False, indent=2))
 
 
+CARD_MARKERS = ('题目列表', '已答', '未答', '答对', '答错')
+
+
+def _classify_block(rgb):
+    """Map a card cell's background colour to a state.
+
+    Measured on 人卫: right ≈ (108,195,138) green, wrong ≈ (232,115,74) orange,
+    answered ≈ (91,141,239) blue, blank ≈ (204,204,204) grey. Thresholds are
+    relative (channel ordering) rather than exact, so theme tweaks still land.
+    """
+    r, g, b = [float(x) for x in rgb]
+    if g > r + 15 and g > b + 10 and g > 110:
+        return 'right'
+    if r > g + 50 and r > b + 50:
+        return 'wrong'
+    if b > r + 25 and b > g + 10:
+        return 'answered'
+    if abs(r - g) < 22 and abs(g - b) < 22 and r > 150:
+        return 'blank'
+    return 'unknown'
+
+
+def _find_card_cells(img, min_area=900, max_area=9000):
+    """Locate the numbered squares on a card screen.
+
+    Uses colour connected-components rather than OCR: the digits are small and
+    white-on-colour, but the squares themselves are large solid blobs, so shape
+    detection is far more reliable than text here.
+    """
+    import numpy as np
+    import cv2
+    arr = np.array(img.convert('RGB'))
+    h, w = arr.shape[:2]
+    # Anything clearly not the white page background and not black text.
+    mx = arr.max(axis=2).astype(int)
+    mn = arr.min(axis=2).astype(int)
+    mask = ((mx < 248) & (mn > 40)).astype('uint8') * 255
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
+    cells = []
+    for i in range(1, n):
+        x, y, cw, ch, area = stats[i]
+        if not (min_area <= area <= max_area):
+            continue
+        if x < w * 0.02 or y < h * 0.15 or y + ch > h * 0.98:
+            continue
+        fill = area / float(cw * ch)
+        if fill < 0.65:                       # text strokes / thin rules
+            continue
+        if not (0.45 <= cw / float(ch) <= 1.35):
+            continue
+        crop = arr[y:y + ch, x:x + cw].reshape(-1, 3)
+        sel = (crop.max(axis=1) < 250) & (crop.min(axis=1) > 45)
+        if sel.sum() < 50:
+            continue
+        med = np.median(crop[sel], axis=0)
+        cells.append({
+            'x': int(x), 'y': int(y), 'w': int(cw), 'h': int(ch),
+            'center': [int(cents[i][0]), int(cents[i][1])],
+            'rgb': [int(v) for v in med],
+            'status': _classify_block(med),
+        })
+    return cells
+
+
+def _row_major(cells):
+    """Sort squares into reading order (row band, then left to right)."""
+    if not cells:
+        return []
+    cells.sort(key=lambda c: c['center'][1])
+    rows, cur, last_y = [], [], None
+    for c in cells:
+        if cur and abs(c['center'][1] - last_y) > 20:
+            rows.append(cur)
+            cur = []
+        cur.append(c)
+        last_y = c['center'][1]
+    if cur:
+        rows.append(cur)
+    out = []
+    for row in rows:
+        out.extend(sorted(row, key=lambda x: x['center'][0]))
+    return out
+
+
+def _number_cells(cells, blocks, start=1):
+    """Give every square its question number, anchored on OCR digits.
+
+    Numbering by position alone double-counts: successive swipes overlap, so the
+    same square reappears on the next screen and a running counter turns 100
+    questions into 285 (measured). OCR digits are unique, so they are the anchor;
+    squares whose digit was missed are interpolated from the nearest anchors in
+    reading order. Only when a screen yields no digits at all does it fall back
+    to a positional run from `start`.
+    """
+    ordered = _row_major(cells)
+    nums = []
+    for b in blocks:
+        t = b['text'].replace(' ', '')
+        if re.fullmatch(r'\d{1,3}', t):
+            nums.append((int(t), b['center_x'], b['center_y']))
+
+    for c in ordered:
+        cx, cy = c['center']
+        best, bd = None, 1e9
+        for n, nx, ny in nums:
+            d2 = (nx - cx) ** 2 + (ny - cy) ** 2
+            if d2 < bd:
+                bd, best = d2, n
+        c['ocr_num'] = best if (best is not None and bd <= 50 ** 2) else None
+
+    anchors = [(i, c['ocr_num']) for i, c in enumerate(ordered) if c['ocr_num']]
+    if not anchors:
+        for i, c in enumerate(ordered):
+            c['index'] = start + i
+        return ordered
+
+    for i, c in enumerate(ordered):
+        if c['ocr_num']:
+            c['index'] = c['ocr_num']
+            continue
+        prev = None
+        nxt = None
+        for ai, an in anchors:
+            if ai < i:
+                prev = (ai, an)
+            elif ai > i and nxt is None:
+                nxt = (ai, an)
+        if prev:
+            c['index'] = prev[1] + (i - prev[0])
+        elif nxt:
+            c['index'] = nxt[1] - (nxt[0] - i)
+        else:
+            c['index'] = start + i
+    return ordered
+
+
+def cmd_card(args):
+    """Read the answer card: which questions are right / wrong / blank.
+
+    Much faster and far more reliable than walking every page with `scan`: the
+    card is one screen, and colour tells state directly. Also works after
+    submitting (right/wrong become visible once the paper is graded).
+
+    Reports only by default. `--jump first-wrong|first-blank|N` taps that cell to
+    navigate there, then leaves confirmation to the caller.
+    """
+    _, _, d = get_device(args.vmindex)
+    img = screenshot(d)
+    text = ' '.join(b['text'] for b in detect._ocr(img))
+    opened = False
+    if not any(k in text for k in CARD_MARKERS):
+        # Card is a top-right titlebar icon on 人卫; try both, keeping whichever
+        # actually changes the screen into the grid.
+        for x, y in ((args.icon_x, args.icon_y), (1884, 82), (1831, 82)):
+            d.click(x, y)
+            time.sleep(args.delay)
+            img = screenshot(d)
+            text = ' '.join(b['text'] for b in detect._ocr(img))
+            if any(k in text for k in CARD_MARKERS):
+                opened = True
+                break
+        if not opened:
+            raise RuntimeError('答题卡没有打开：界面里没有「题目列表/已答/未答」等字样。'
+                               '可能这个平台没有答题卡，或用 `ui` 找入口后点开再重试。')
+
+    cells = _number_cells(_find_card_cells(img), detect._ocr(img), 1)
+    if not cells:
+        raise RuntimeError('没找到题号方块；把截图存下来看看（--keep）。')
+
+    # A card is a scrolling grid: one screen holds ~30 questions, so sweep until
+    # the numbers stop growing. Each sweep is numbered from the last collected
+    # number, because a scrolled screen no longer starts at 1.
+    collected = {c['index']: c for c in cells}
+    sweeps = 1
+    while args.scroll and sweeps < args.max_sweeps:
+        before = len(collected)
+        start = max(collected) + 1
+        d.swipe(960, 800, 960, 260, 0.25)
+        time.sleep(args.delay)
+        img = screenshot(d)
+        got = _number_cells(_find_card_cells(img), detect._ocr(img), start)
+        for c in got:
+            collected.setdefault(c['index'], c)
+        sweeps += 1
+        if len(collected) == before:
+            break
+    cells = [collected[k] for k in sorted(collected)]
+
+    by = {'right': [], 'wrong': [], 'blank': [], 'answered': [], 'unknown': []}
+    for c in cells:
+        by[c['status']].append(c['index'])
+
+    if args.keep:
+        img.save(args.keep)
+
+    out = {
+        'total_cells': len(cells),
+        'counts': {k: len(v) for k, v in by.items() if v},
+        'wrong': by['wrong'],
+        'blank': by['blank'],
+        'answered_unmarked': by['answered'],
+        'unknown': by['unknown'],
+        'cells': [{'index': c['index'], 'status': c['status'],
+                   'center': c['center'], 'rgb': c['rgb']} for c in cells],
+        'screenshot': args.keep,
+    }
+
+    if args.jump and args.jump != 'no':
+        target = None
+        if args.jump == 'first-wrong' and by['wrong']:
+            target = by['wrong'][0]
+        elif args.jump == 'first-blank' and by['blank']:
+            target = by['blank'][0]
+        elif args.jump.isdigit():
+            target = int(args.jump)
+        if target:
+            cell = next((c for c in cells if c['index'] == target), None)
+            if cell:
+                d.click(cell['center'][0], cell['center'][1])
+                time.sleep(args.delay)
+                out['jumped_to'] = target
+                out['progress_after'] = dev.read_progress(d)
+        elif not by['wrong'] and not by['blank']:
+            out['jump_note'] = '没有错题/空题可跳'
+
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
 def cmd_scan(args):
     """Walk the paper and stop at the first question with nothing selected.
 
@@ -1173,6 +1401,20 @@ def main():
     lt.add_argument('--out', required=True, help='bank.jsonl / bank.txt / bank.pdf')
     lt.add_argument('--limit', type=int, default=40)
     lt.set_defaults(func=cmd_lint)
+
+    cd = sub.add_parser('card',
+                        help='read the answer card: right/wrong/blank per question')
+    cd.add_argument('--jump', default='no',
+                    help='first-wrong | first-blank | 题号 | no')
+    cd.add_argument('--icon-x', type=int, default=1884,
+                    help='titlebar icon that opens the card')
+    cd.add_argument('--icon-y', type=int, default=82)
+    cd.add_argument('--delay', type=float, default=1.2)
+    cd.add_argument('--scroll', action='store_true',
+                    help='swipe through the whole card (more than one screen)')
+    cd.add_argument('--max-sweeps', type=int, default=12)
+    cd.add_argument('--keep', default=None, help='save the card screenshot')
+    cd.set_defaults(func=cmd_card)
 
     sc = sub.add_parser('scan',
                         help='walk the paper, stop at the first BLANK question '
