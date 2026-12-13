@@ -1041,8 +1041,52 @@ def _find_card_cells(img):
             'center': [int(cents[i][0]), int(cents[i][1])],
             'rgb': [int(v) for v in med],
             'status': _classify_block(med),
+            'hollow': False,
         })
-    return cells
+
+    # Unanswered squares are drawn as an OUTLINE with a white inside (measured on
+    # the 内科学 card: blue 1-2px border, white fill). The fill-based pass above
+    # can never see them — border area is far below the blob threshold and its
+    # fill ratio fails too — so a card with one answered question reported exactly
+    # one cell. Detect outlines separately.
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 60, 160)
+    contours, _hier = cv2.findContours(edges, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in contours:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if not (0.55 * min_area ** 0.5 <= min(bw, bh) and max(bw, bh) <= 160):
+            continue
+        if not (0.65 <= bw / float(bh) <= 1.5):
+            continue
+        if not (min_area * 0.5 <= bw * bh <= max_area * 2.5):
+            continue
+        if x < w * 0.02 or y < h * 0.15 or y + bh > h * 0.98:
+            continue
+        # inner fill: white inside means "hollow" (unanswered); coloured means the
+        # outline belongs to a filled square already picked up above.
+        inner = arr[y + 5:y + bh - 5, x + 5:x + bw - 5]
+        if inner.size < 100:
+            continue
+        med_in = np.median(inner.reshape(-1, 3), axis=0)
+        if float(med_in.min()) < 232:
+            continue                      # not hollow; the fill pass owns it
+        cells.append({
+            'x': int(x), 'y': int(y), 'w': int(bw), 'h': int(bh),
+            'center': [int(x + bw / 2), int(y + bh / 2)],
+            'rgb': [int(v) for v in med_in],
+            'status': 'blank',
+            'hollow': True,
+        })
+
+    # A filled square has an outline too, so the same cell can appear twice.
+    dedup = []
+    for c in cells:
+        if any(abs(c['center'][0] - d['center'][0]) <= 18 and
+               abs(c['center'][1] - d['center'][1]) <= 18 for d in dedup):
+            continue
+        dedup.append(c)
+    return dedup
 
 
 def _fill_grid(cells, col_tol=70, row_tol=25):
@@ -1509,8 +1553,15 @@ def cmd_card(args):
         return
 
     for c in raw_cells:
-        c['status'] = (_classify_by_profile(c['rgb'], profile['colors'], profile['tolerance'])
-                       if profile else _classify_block(c['rgb']))
+        # White inside = nothing selected, regardless of profile (profiles usually
+        # only list the pale grey used by other apps, so white would come back
+        # 'unknown' and hide exactly the empty questions we care about).
+        if c.get('hollow') or min(c['rgb']) > 245:
+            c['status'] = 'blank'
+        else:
+            c['status'] = (_classify_by_profile(c['rgb'], profile['colors'],
+                                                profile['tolerance'])
+                           if profile else _classify_block(c['rgb']))
 
     raw_cells = _fill_grid(raw_cells)
     cells = _number_cells(raw_cells, detect._ocr(img), 1)
@@ -1528,9 +1579,12 @@ def cmd_card(args):
         img = screenshot(d)
         got = _find_card_cells(img)
         for c in got:
-            c['status'] = (_classify_by_profile(c['rgb'], profile['colors'],
-                                                profile['tolerance'])
-                           if profile else _classify_block(c['rgb']))
+            if c.get('hollow') or min(c['rgb']) > 245:
+                c['status'] = 'blank'
+            else:
+                c['status'] = (_classify_by_profile(c['rgb'], profile['colors'],
+                                                    profile['tolerance'])
+                               if profile else _classify_block(c['rgb']))
         got = _number_cells(_fill_grid(got), detect._ocr(img), start)
         for c in got:
             collected.setdefault(c['index'], c)
