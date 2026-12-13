@@ -134,7 +134,7 @@ def tap_judge(d, img, correct: bool, flip: bool, blocks=None):
 def cmd_inspect(args):
     root, serial, d = get_device(args.vmindex)
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    blocks = detect.strip_watermarks(detect._ocr(img))
     qtype = detect.detect_type(img, blocks)
     quiz = detect.is_quiz_page(img, blocks)
     # Off a quiz page the "options" are really list rows / menu items; returning
@@ -470,13 +470,16 @@ def cmd_record(args):
     jsonl, pages = _record_paths(out)
 
     if args.build:
-        info = _build_pdf(out, jsonl, pages, args)
+        info = _build_pdf(out, jsonl, pages)
         print(json.dumps(info, ensure_ascii=False))
         return
 
     root, serial, d = get_device(args.vmindex)
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    # Strip watermarks here too: this path is usually an answering page (clean),
+    # but some apps watermark every screen, and a bank full of 出版社 noise is
+    # exactly what `lint` then has to clean up by hand.
+    blocks = detect.strip_watermarks(detect._ocr(img))
     if not detect.is_quiz_page(img, blocks):
         raise RuntimeError('Not on a quiz page; nothing to record.')
 
@@ -510,10 +513,10 @@ def cmd_record(args):
     }
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    jsonl.open('a', encoding='utf-8')  # touch
+    jsonl.touch()                      # ensure the file exists for the count below
     if args.mode == 'pdf':
         pages.mkdir(parents=True, exist_ok=True)
-        n = sum(1 for _ in jsonl.open(encoding='utf-8')) + 1
+        n = len(jsonl.read_text(encoding='utf-8').splitlines()) + 1
         name = f'{n:04d}.png'
         img.save(pages / name)
         rec['page'] = name
@@ -530,7 +533,7 @@ def cmd_record(args):
         'saved': str(out if args.mode == 'txt' else jsonl),
         'mode': args.mode,
         'question': rec,
-        'total': sum(1 for _ in jsonl.open(encoding='utf-8')),
+        'total': len(jsonl.read_text(encoding='utf-8').splitlines()),
         'hint': ('run `record --out ... --build` to merge pages into PDF'
                  if args.mode == 'pdf' else None),
     }, ensure_ascii=False, indent=2))
@@ -568,7 +571,7 @@ def _txt_block(rec: dict) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def _build_pdf(out: Path, jsonl: Path, pages: Path, args):
+def _build_pdf(out: Path, jsonl: Path, pages: Path):
     """Merge collected screenshots into one PDF, answer printed under each."""
     from PIL import Image, ImageDraw
     if not jsonl.exists():
@@ -624,7 +627,7 @@ def cmd_score(args):
     """Read the score shown after submitting (OCR, with a screenshot fallback)."""
     _, _, d = get_device(args.vmindex)
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    blocks = detect.strip_watermarks(detect._ocr(img))
     text = ' '.join(b['text'] for b in blocks)
     m = SCORE_PAT.search(text)
     if args.keep:
@@ -766,7 +769,7 @@ def cmd_review(args):
     pdf_info = None
     if pdf_path and jsonl.exists():
         try:
-            pdf_info = _build_pdf(pdf_path, jsonl, pages, args)
+            pdf_info = _build_pdf(pdf_path, jsonl, pages)
         except Exception as e:
             pdf_info = {'error': f'{type(e).__name__}: {e}'}
 
@@ -795,7 +798,7 @@ def cmd_ui(args):
     lets the model decide what to tap. Pair with `tap` then re-run `ui`/`inspect`
     to confirm the screen actually changed.
     """
-    root_doc, serial, d = get_device(args.vmindex)
+    _, serial, d = get_device(args.vmindex)
     import xml.etree.ElementTree as ET
     nodes, err = [], None
     try:
@@ -845,7 +848,7 @@ def cmd_tap(args):
     d.click(args.x, args.y)
     time.sleep(args.delay)
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    blocks = detect.strip_watermarks(detect._ocr(img))
     print(json.dumps({
         'tapped': [args.x, args.y],
         'progress': dev.read_progress(d),
@@ -955,17 +958,23 @@ def _classify_block(rgb):
     return 'unknown'
 
 
-def _find_card_cells(img, min_area=900, max_area=9000):
+def _find_card_cells(img):
     """Locate the numbered squares on a card screen.
 
     Uses colour connected-components rather than OCR: the digits are small and
     white-on-colour, but the squares themselves are large solid blobs, so shape
     detection is far more reliable than text here.
+
+    Blob area is expressed as a fraction of the screen, not in absolute pixels —
+    a hard-coded 900..9000 works at 1920x1080 and silently finds nothing at 4K
+    or on a 720p profile. Measured square is ~43x56 px at 1080p ≈ 0.12% of frame.
     """
     import numpy as np
     import cv2
     arr = np.array(img.convert('RGB'))
     h, w = arr.shape[:2]
+    area_px = float(w * h)
+    min_area, max_area = area_px * 0.0004, area_px * 0.006
     # Anything clearly not the white page background and not black text.
     mx = arr.max(axis=2).astype(int)
     mn = arr.min(axis=2).astype(int)
@@ -1074,7 +1083,7 @@ def _load_profile(path):
 
     Deliberately JSON, not Python: adapting to a new app must not require writing
     code. Everything that differs between platforms — where the card entry is,
-    what the colours mean, how many columns — lives here.
+    what the colours mean — lives here.
     """
     p = json.loads(Path(path).read_text(encoding='utf-8'))
     if 'entry_icon' not in p:
@@ -1084,8 +1093,9 @@ def _load_profile(path):
             '先用 `ui` 找到入口控件的 center 坐标再填进来。')
     p.setdefault('entry_markers', list(CARD_MARKERS))
     p.setdefault('tolerance', 40)
-    p.setdefault('colors', {})
-    p.setdefault('columns', 5)
+    if not p.get('colors'):
+        raise RuntimeError('profile 缺少 colors：至少给出每种状态的参考 RGB'
+                           '（先用 `card --dump-colors` 采样）。')
     return p
 
 
@@ -1113,7 +1123,6 @@ def cmd_card(args):
           "platform": "某平台",
           "entry_icon": [1884, 82],          // 打开答题卡的图标坐标（必填，来自 ui）
           "entry_markers": ["题目列表"],      // 出现这些字说明已经打开了
-          "columns": 5,                       // 网格列数（只影响可读性）
           "tolerance": 40,                    // 颜色容差
           "colors": {                         // 每种状态的参考 RGB，可多给几个
             "right":    [[93,195,136]],
@@ -1354,6 +1363,21 @@ def _progress_moved(d, before):
     return bool(before and now and now[0] != before[0]), now
 
 
+def _screen_fp(d):
+    """Textual fingerprint of the screen, for apps that print no question number.
+
+    Plenty of quiz apps show only 上一题/下一题, so read_progress returns None and
+    a question-number check can never succeed. Comparing the OCR text is the only
+    available proof that the tap did something. Watermarks are stripped first,
+    otherwise a blinking timestamp would make every screen look different.
+    """
+    try:
+        blocks = detect.strip_watermarks(detect._ocr(screenshot(d)))
+        return hash(' | '.join(b['text'] for b in blocks)) if blocks else None
+    except Exception:
+        return None
+
+
 def advance(d, direction='next', delay=0.8, allow=('button', 'swipe', 'key')):
     """Move one question, however this app happens to do it.
 
@@ -1364,11 +1388,12 @@ def advance(d, direction='next', delay=0.8, allow=('button', 'swipe', 'key')):
       * swipe / arrow key only (some apps wire 左滑 to next, or listen for the
         Android DPAD keys).
 
-    Tries each in order and confirms by watching the question number, so a method
-    that "works" but lands on the same page is rejected. Returns what happened so
-    the caller can log which mechanism this platform uses.
+    Confirmation: by question number when the app shows one, otherwise by screen
+    text changing. Without the fallback every app that hides its progress would
+    report "navigation failed" forever even though the tap worked.
     """
     before = dev.read_progress(d)
+    fp = _screen_fp(d) if before is None else None
     tried = []
     for method in allow:
         if method == 'button':
@@ -1384,14 +1409,20 @@ def advance(d, direction='next', delay=0.8, allow=('button', 'swipe', 'key')):
             d.shell(f'input keyevent {NAV_KEY[direction]}')
             tried.append({'method': 'keyevent'})
         time.sleep(delay)
-        moved, after = _progress_moved(d, before)
+        if before is not None:
+            moved, after = _progress_moved(d, before)
+            via = 'progress'
+        else:
+            new_fp = _screen_fp(d)
+            moved = bool(fp is not None and new_fp is not None and new_fp != fp)
+            after, via = None, 'screen'
         if moved:
             return {'ok': True, 'method': method, 'from': before, 'to': after,
-                    'tried': tried}
-    moved, after = _progress_moved(d, before)
+                    'verified_by': via, 'tried': tried}
+    after = dev.read_progress(d)
     return {'ok': False, 'method': None, 'from': before, 'to': after,
             'tried': tried,
-            'hint': 'three mechanisms all failed to change the question number; '
+            'hint': 'all mechanisms failed to change the screen; '
                     'ask the user which gesture this app uses'}
 
 

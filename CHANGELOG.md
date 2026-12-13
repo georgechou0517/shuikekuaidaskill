@@ -68,6 +68,36 @@
   实测铁证：100 题里 5 道多选（答案 ACDE / ABDE）全被 `detect_type` 标成 `single`，
   因为答案页整卷只印一个 `A1型题` 标签。PDF/TXT 标题已改为 `#96 [多选]` 这种形式。
 
+### 代码审查（死代码 / bug）
+
+**真 bug（会导致功能失效）**
+
+- `advance()` 在**不显示题号的平台永远返回失败**：`read_progress()` 为 None 时
+  `_progress_moved()` 恒 False，三种翻页机制全部"失败"，即使点成功了。
+  实测这类平台很常见（只画上一题/下一题）。已加 `_screen_fp()` 兜底：无题号时用
+  去水印后的屏幕文字变化确认翻页，返回值新增 `verified_by: progress|screen`。
+- `record` / `inspect` / `score` / `tap` 未过滤水印：`inspect` 的选项会被水印顶掉，
+  `record` 会把"人民卫生电子音像出版社"记进题库（之后还得靠 `lint` 手工清）。统一走 `strip_watermarks`。
+- `profile` 缺 `colors` 时静默把所有格子判成 `unknown`，看起来像"平台没答题卡"；改为直接报错。
+
+**死代码**
+
+- 删除 `_build_pdf()` 的未使用参数 `args`（2 处调用同步）。
+- 删除 `cmd_ui()` 未使用的解包变量 `root_doc`。
+- 删除 profile 的 `columns` 字段——设了从头到尾没用过（代码、模板、文档一并去掉）。
+- `cmd_record` 的 `jsonl.open('a')  # touch` 泄漏句柄，改 `Path.touch()`；
+  两处 `sum(1 for _ in f.open())` 统计行数改为 `read_text().splitlines()`。
+
+**健壮性**
+
+- `_find_card_cells()` 的方块面积阈值 900–9000 px 写死等于只适配 1080p，
+  改按画面比例（0.04%–0.6%），4K / 720p 不再静默找不到格子。
+- SKILL 补一句：**无题号平台无法判断"选完是否自动跳题"**，advance 可能多翻一页，
+  这类平台必须先问用户，是就完全不要调翻页。
+
+**未修（判为不需要）**：`cb` / `fetch` 是回调不是死代码；`_fields_` 是 ctypes 必需；
+`cmd_*` 由 `set_defaults(func=...)` 调用，静态计数看不到。
+
 ### 答题卡入口不再假设右上角
 
 - 删除 `card` 里硬编码的入口兜底坐标 (1884,82)/(1831,82)。实测反例：同一 App **首页右上角是搜索按钮**、

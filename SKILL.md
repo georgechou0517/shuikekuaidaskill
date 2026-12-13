@@ -536,6 +536,10 @@ python scripts/answer.py nav --dir next --allow swipe   # 只试某一种
 ```
 
 `now --answer X --next` 已内置该判断，自动跳转时返回 `"method": "auto"`。
+
+> **没有题号的平台无法自动判断自动跳转**（`progress` 读不到）。这种平台上 `advance()` 会改用
+> 屏幕文字变化来确认翻页，但"点完选项是否已自动跳"它看不出来——可能多翻一题。
+> 遇到这类平台，**先问用户"选完会自动跳到下一题吗"**，是就完全不要调翻页。
 `batch` 与 `goto` 同样走 `advance()`，遇到没有按钮的平台不需要额外参数。
 
 ### 4. 批量作答（可选）
@@ -839,7 +843,6 @@ python scripts/answer.py tap --x 960 --y 309
   "platform": "平台名",
   "entry_icon": [0, 0],
   "entry_markers": ["题目列表", "答题卡"],
-  "columns": 5,
   "tolerance": 40,
   "colors": {
     "right":    [[93, 195, 136]],
@@ -856,7 +859,6 @@ python scripts/answer.py tap --x 960 --y 309
 | `entry_markers` | 是 | 字符串数组 | 打开成功的标志文字，**至少给 1 个**，越独特越好（如"题目列表"） |
 | `colors` | 是 | `{状态: [[r,g,b], ...]}` | 每种状态的参考色，**同一状态可给多种**（如两种灰） |
 | `tolerance` | 否 | 整数，默认 40 | 颜色容差；判错状态就调大，混淆就调小 |
-| `columns` | 否 | 整数 | 网格列数，只影响可读性 |
 
 状态名只能用：`right` / `wrong` / `answered` / `blank` / `unknown`。
 
