@@ -31,16 +31,19 @@ import uiautomator2 as u2
 
 # Kept in the user profile, NOT inside the skill directory: a local install path
 # must never end up in a published package, and re-installing the skill should
-# not lose it. (An earlier version wrote it next to SKILL.md and it leaked into
-# the release zip.)
-CACHE_FILE = Path.home() / '.workbuddy' / 'shuikekuaida_mumu_path.txt'
-_LEGACY_CACHE = Path(__file__).resolve().parent.parent / 'mumu_install_path.txt'
+# not lose it. Platform-neutral on purpose — this skill runs under any agent
+# client, not just one vendor's.
+CACHE_FILE = Path.home() / '.shuikekuaida_mumu_path.txt'
+_LEGACY_CACHE = (
+    Path(__file__).resolve().parent.parent / 'mumu_install_path.txt',
+    Path.home() / '.workbuddy' / 'shuikekuaida_mumu_path.txt',
+)
 
 
 def find_mumu_root() -> str:
     """Locate MuMu install root. Returns path containing nx_main\\mumu-cli.exe."""
     candidates = []
-    for cache in (CACHE_FILE, _LEGACY_CACHE):
+    for cache in (CACHE_FILE,) + _LEGACY_CACHE:
         if cache.exists():
             try:
                 v = cache.read_text(encoding='utf-8').strip()
@@ -757,16 +760,42 @@ def read_progress(d: u2.Device):
 
 LAST_CAPTURE_MODE = 'adb'
 
+# Capture policy. None = auto (adb, fall back to Windows when black).
+# 'windows' = exam mode: never call adb screencap at all.
+#
+# Why it matters: some proctored exam apps detect screencap (polling the
+# SurfaceFlinger/screencap pipe, or a FLAG_SECURE probe) and eject the candidate.
+# A Windows-side window grab is invisible to the guest OS — the app only ever
+# sees its own pixels being composed. It has a cost: the emulator window must be
+# visible and unobstructed, because we can only capture what is actually painted
+# on the host screen.
+_CAPTURE_MODE = None
+
+
+def set_capture_mode(mode):
+    """'windows' forces host-side capture only; None restores auto."""
+    global _CAPTURE_MODE
+    if mode not in (None, 'windows', 'auto'):
+        raise ValueError(f'unknown capture mode: {mode}')
+    _CAPTURE_MODE = None if mode in (None, 'auto') else 'windows'
+
 
 def screenshot(d: u2.Device):
     """Return a PIL RGB screenshot in device coordinates.
 
-    Tries adb; if the result is black (FLAG_SECURE), falls back to Windows capture.
+    auto: try adb, fall back to Windows capture when the frame is black.
+    windows (exam mode): host-side capture only — adb is never touched, and a
+    failure is raised instead of silently falling back, because falling back
+    would be exactly the behaviour that gets a user ejected from an exam.
     """
     global LAST_CAPTURE_MODE
-    img = d.screenshot()
-    if not _is_blank(img):
+    if _CAPTURE_MODE == 'windows':
+        image = grab_windows(d)
+        LAST_CAPTURE_MODE = 'windows'
+        return image
+    image = d.screenshot()
+    if not _is_blank(image):
         LAST_CAPTURE_MODE = 'adb'
-        return img
+        return image
     LAST_CAPTURE_MODE = 'windows'
     return grab_windows(d)

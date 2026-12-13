@@ -172,6 +172,11 @@ def apply(d, answer: str) -> dict:
 
 
 def main():
+    # Exam mode: never touch adb screencap (proctored apps detect it and eject).
+    if '--exam' in sys.argv:
+        dev.set_capture_mode('windows')
+        _log('EXAM MODE: adb screencap disabled, host-side capture only')
+
     RUN.mkdir(parents=True, exist_ok=True)
     for f in (CTL, STATE, CURSOR):
         f.unlink(missing_ok=True)

@@ -1483,6 +1483,8 @@ def cmd_submit(args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--vmindex', type=int, default=0)
+    p.add_argument('--exam', action='store_true',
+                   help='考试模式：完全不用 adb 截图，只用电脑系统截图 + 控件树')
     sub = p.add_subparsers(dest='cmd', required=True)
 
     ins = sub.add_parser('inspect')
@@ -1614,6 +1616,11 @@ def main():
     rv.set_defaults(func=cmd_review)
 
     args = p.parse_args()
+    if args.exam:
+        # Exam mode: adb screencap is never called, not even once, because some
+        # proctored apps detect it and eject the candidate. Must be set before
+        # the subcommand builds its device handle.
+        dev.set_capture_mode('windows')
     args.func(args)
 
 

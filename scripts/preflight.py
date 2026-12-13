@@ -21,9 +21,15 @@ from device import (find_mumu_root, discover_serial, cli, cli_binary,  # noqa: E
                     mumu_version, version_tuple, MYMUU_MIN_VERSION)
 
 MIN_VER_STR = '.'.join(str(x) for x in MYMUU_MIN_VERSION)
+# Best-effort hint only. A skill must run under any agent client, so we cannot
+# assume one vendor's plugin layout: these are just the locations we know how to
+# look at. The authoritative check is whether `ima-mcp` tools are visible in the
+# current session — if this says "not found" but the tools are there, ignore it.
 IMA_MARKERS = (
     Path.home() / '.workbuddy' / 'plugins' / 'cache' /
     'workbuddy-connector-plugins-official' / 'ima-mcp',
+    Path.home() / '.config' / 'mcp' / 'ima-mcp',
+    Path.home() / 'AppData' / 'Roaming' / 'mcp' / 'ima-mcp',
 )
 
 
@@ -215,10 +221,12 @@ def main():
     ima_dir = next((p for p in IMA_MARKERS if p.exists()), None)
     results.append(stage(
         'ima_installed', bool(ima_dir),
-        str(ima_dir) if ima_dir else '未检测到 IMA 连接器（ima-mcp）',
+        (str(ima_dir) if ima_dir else
+         '未在已知路径找到 IMA 连接器（仅本地文件的旁证，不代表不可用）'),
         None if ima_dir else
-        '若用户选择 IMA 知识库：自动安装 ima-mcp 连接器与 IMA skill，'
-        '再引导用户申请并配置 key；装好后用 get_knowledge_base_list 校验库是否存在'))
+        '若用户选择 IMA 知识库：以**当前会话能否调用 ima-mcp 工具**为准；'
+        '不能则用客户端自带的连接器/插件市场安装，再引导用户完成网页授权'
+        '（IMA 不需要 API key），最后用 get_knowledge_base_list 校验库是否存在'))
 
     missing_names = [r['name'] for r in results if not r['ok']]
     # Version check is informational: it must never affect all_ok, and when the
