@@ -1111,6 +1111,203 @@ def _classify_by_profile(rgb, colors, tol):
     return best
 
 
+FIGURE_BACK_IDS = ('student_preview_back', 'iv_back', 'back', 'back_btn')
+
+
+def _figure_region(img, blocks):
+    """Locate an inline thumbnail in the stem area.
+
+    The picture is embedded in rich text, so the control tree shows no ImageView
+    at all (verified on 人卫: the stem row is a bare LinearLayout). It has to be
+    found in pixels: everything above the first option, minus the text boxes
+    themselves, minus near-white background — whatever is left with real area is
+    the image.
+
+    Returns (x0, y0, x1, y1, area) or None.
+    """
+    import numpy as np
+    import cv2
+
+    arr = np.array(img.convert('RGB'))
+    h, w = arr.shape[:2]
+    opts = detect.locate_options(img, expected_count=6, blocks=blocks)
+    top = 150
+    # locate_options yields the row *centre* in 'y' and rows are ~70px tall, so
+    # the stem area ends half a row above the first option.
+    bottom = int(min([o['y'] for o in opts])) - 35 if opts else int(h * 0.5)
+    if bottom <= top + 20:
+        return None
+
+    mask = np.zeros((h, w), np.uint8)
+    mask[top:bottom, :] = 255
+    for b in blocks:                      # text is not the picture
+        cv2.rectangle(mask, (int(b['x0']) - 3, int(b['y0']) - 3),
+                      (int(b['x1']) + 3, int(b['y1']) + 3), 0, -1)
+    content = ((arr.max(axis=2) < 245)).astype(np.uint8) * 255
+    content[mask == 0] = 0
+
+    n, _lab, stats, _c = cv2.connectedComponentsWithStats(content, 8)
+    best = None
+    for i in range(1, n):
+        x, y, cw, ch, area = stats[i]
+        if area < 300 or cw < 15 or ch < 10:
+            continue
+        if area > (bottom - top) * w * 0.3:   # a full-bleed band, not a thumbnail
+            continue
+        if best is None or area > best[4]:
+            best = (int(x), int(y), int(x + cw), int(y + ch), int(area))
+    return best
+
+
+def _figure_back(d):
+    """Tap the '<' button on the full-size image screen.
+
+    Prefers the control tree (exact bounds, no guessing); falls back to the
+    top-left corner, which is where every Android photo viewer puts it.
+    """
+    hit = dev.click_button(d, ('返回', '返回上一级'))
+    if hit.get('via') != 'none':
+        return hit
+    try:
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(d.dump_hierarchy())
+        for n in root.iter('node'):
+            rid = (n.get('resource-id') or '').split('/')[-1]
+            if rid in FIGURE_BACK_IDS and n.get('clickable') == 'true':
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', '') or '')
+                if m:
+                    x0, y0, x1, y1 = map(int, m.groups())
+                    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+                    d.click(cx, cy)
+                    return {'via': 'tree-id', 'resource_id': rid, 'x': cx, 'y': cy}
+    except Exception:
+        pass
+    d.click(48, 84)
+    return {'via': 'corner', 'x': 48, 'y': 84}
+
+
+def _trim_figure(img, min_width=900):
+    """Crop the white margin off a viewer screenshot and scale the图 up.
+
+    The viewer shows the picture at its native size in the middle of a 1920x1080
+    canvas — measured: a 290x210 ECG surrounded by empty white. Handing that to a
+    multimodal model wastes most of its input tokens on nothing, and the waveform
+    stays unreadably small. Crop first, then scale up (LANCZOS) so thin QRS
+    strokes survive; scaling cannot add detail but it does make the pixels the
+    model sees worth its attention.
+    """
+    import numpy as np
+    import cv2
+    from PIL import Image as _Image
+    arr = np.array(img.convert('RGB'))
+    mask = ((arr.min(axis=2) < 250)).astype(np.uint8) * 255
+    # Not the overall bounding box: the status bar clock and the back arrow are
+    # also non-white, and taking min/max of every pixel yields nearly the whole
+    # screen (measured 1920x756 instead of the ~290x210 image).
+    # The picture is by far the largest connected blob on a viewer screen.
+    n, _lab, stats, _c = cv2.connectedComponentsWithStats(mask, 8)
+    if n <= 1:
+        return img
+    best = max(range(1, n), key=lambda i: stats[i][4])
+    x0, y0, cw, ch, area = stats[best]
+    if cw < 60 or ch < 60:
+        return img
+    out = img.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch)))
+    if out.width < min_width:
+        scale = min_width / float(out.width)
+        out = out.resize((int(out.width * scale), int(out.height * scale)),
+                         _Image.LANCZOS)
+    return out
+
+
+def cmd_figure(args):
+    """Handle a question whose stem embeds a picture.
+
+    人卫 puts a thumbnail inside the stem text; tapping it opens a full-screen
+    viewer with a '<' back button. Only a multimodal model can read it, so the
+    command serves both cases:
+
+      --detect : report whether this question has one, and (with --log) append a
+                 skip record so the run can tell the user at the end
+      --save   : tap in, capture the full-size image, come back
+
+    Text-only models must NOT answer these questions: skip them, keep the paper
+    unsubmitted, and report at the end.
+    """
+    _, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect.strip_watermarks(detect._ocr(img))
+    if not detect.is_quiz_page(img, blocks):
+        raise RuntimeError('Not on a quiz page; open the question first.')
+
+    box = _figure_region(img, blocks)
+    progress = dev.read_progress(d)
+    index = progress[0] if progress else None
+
+    if box is None:
+        print(json.dumps({'has_figure': False, 'index': index,
+                          'hint': '这道题没有图，按普通题作答即可'},
+                         ensure_ascii=False, indent=2))
+        return
+
+    x0, y0, x1, y1, area = box
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    result = {'has_figure': True, 'index': index,
+              'thumbnail': [x0, y0, x1, y1], 'area': area,
+              'center': [cx, cy]}
+
+    if args.detect:
+        skipped = []
+        if args.log:
+            p = Path(args.log)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            rec = {'index': index, 'reason': '题干含图片', 'ts': int(time.time())}
+            with p.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+            skipped = [json.loads(l)['index'] for l in
+                       p.read_text(encoding='utf-8').splitlines() if l.strip()]
+        result['action'] = 'skip'
+        result['skipped'] = skipped
+        result['hint'] = ('纯文本模型：跳过此题，不要作答；全部答完后告知用户这些题号，'
+                          '并且即使开了自动交卷也不要交卷')
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    # --- capture the full-size image ---
+    d.click(cx, cy)
+    time.sleep(args.delay)
+    full = screenshot(d)
+    # A viewer screen has no question text; that is the reliable signal that the
+    # tap actually opened the picture (coordinates can land on the stem instead).
+    opened = not detect.is_quiz_page(full, detect._ocr(full))
+    if not opened:
+        result['opened'] = False
+        result['hint'] = ('点了缩略图但没进入大图（可能坐标偏了）。'
+                          '可用 tap 手动点，或把缩略图位置报给用户。')
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    out = Path(args.save)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    trimmed = full if args.raw else _trim_figure(full)
+    trimmed.save(out)
+    back = _figure_back(d)
+    time.sleep(args.delay)
+    after = dev.read_progress(d)
+
+    result.update({
+        'opened': True,
+        'image': str(out),
+        'image_size': list(trimmed.size),
+        'screen_size': list(full.size),
+        'back': back,
+        'back_to_question': bool(after),
+        'progress': after,
+        'hint': '把这张图连同题干一起判断；答完这题再翻页',
+    })
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def cmd_card(args):
     """Read the answer card: which questions are right / wrong / blank.
 
@@ -1604,6 +1801,18 @@ def main():
     lt.add_argument('--out', required=True, help='bank.jsonl / bank.txt / bank.pdf')
     lt.add_argument('--limit', type=int, default=40)
     lt.set_defaults(func=cmd_lint)
+
+    fig = sub.add_parser('figure',
+                         help='题干内嵌图片：检测 / 点开大图 / 返回题干')
+    fig.add_argument('--detect', action='store_true',
+                     help='只判断有没有图（纯文本模型用），不做任何点击')
+    fig.add_argument('--save', default=None, help='大图保存路径（多模态模型用）')
+    fig.add_argument('--log', default=None,
+                     help='跳过记录 jsonl（配 --detect，用于最后汇报）')
+    fig.add_argument('--raw', action='store_true',
+                     help='保存整屏原图（默认裁剪白边并放大）')
+    fig.add_argument('--delay', type=float, default=1.5)
+    fig.set_defaults(func=cmd_figure)
 
     cd = sub.add_parser('card',
                         help='read the answer card: right/wrong/blank per question')

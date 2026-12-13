@@ -542,6 +542,44 @@ python scripts/answer.py nav --dir next --allow swipe   # 只试某一种
 > 遇到这类平台，**先问用户"选完会自动跳到下一题吗"**，是就完全不要调翻页。
 `batch` 与 `goto` 同样走 `advance()`，遇到没有按钮的平台不需要额外参数。
 
+### 3.5 题干带图片的题（富文本平台必看）
+
+有些题的题干里嵌了一张缩略图（如「图中心电图为 [图]」）。**控件树里看不到它**——人卫是 WebView
+富文本的内联 `<img>`，整行只有一个空 LinearLayout。只能靠像素找：选项以上、去掉文字框、剩下的实心块。
+
+```bash
+# 只判断有没有图（不点击）
+python scripts/answer.py figure --detect --log skips.jsonl
+
+# 取图（点开 → 截图 → 裁掉白边并放大 → 点「<」返回题干）
+python scripts/answer.py figure --save fig/q22.png
+```
+
+返回 `has_figure: true/false`；`--save` 还会给出 `image`、`back_to_question`、`progress`。
+
+#### 多模态模型
+
+```
+1. `inspect` 读题干 + 选项
+2. `figure --save fig/qNN.png`      # 拿到清晰大图
+3. 图文一起判断 -> `now --answer X`
+```
+
+#### 纯文本模型（不能读图）
+
+```
+1. `figure --detect --log skips.jsonl`   # has_figure=true 会自动记一笔跳过
+2. 跳过这题，不要作答，不要翻页猜
+3. 全部答完后，把 skipped 里的题号报给用户
+4. 即使开了自动交卷，也不要交卷！
+```
+
+> **为什么必须不交卷**：跳过 = 这题是空的。空题交上去就是直接丢分，用户还以为你全做完了。
+> 这是唯一一条「自动交卷开着也不能交」的例外，没有任何商量余地。
+
+判断有没有图**不要靠题干里的"图"字**——"心电图""图片"这类词经常出现在纯文字题里。
+只信 `has_figure`。
+
 ### 4. 批量作答（可选）
 
 答案写入文本文件，一行一题（空行/`#` 开头跳过；空行不翻页）：
