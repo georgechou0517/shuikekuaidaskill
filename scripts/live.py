@@ -111,6 +111,15 @@ def apply(d, answer: str) -> dict:
         # list up top while the tappable radios form a row near the bottom, so
         # OCR-derived coordinates would click empty space.
         buttons = dev.locate_choice_buttons(d)
+        if not buttons:
+            # Same trap as at startup: the tree can lag one frame behind the
+            # screen. Waiting a few hundred ms beats falling back to a guessed
+            # OCR circle that clicks outside the row.
+            for _ in range(5):
+                time.sleep(0.4)
+                buttons = dev.locate_choice_buttons(d)
+                if buttons:
+                    break
         if buttons:
             by_letter = {b['letter']: b for b in buttons}
             for L in act['letters']:
@@ -147,9 +156,9 @@ def apply(d, answer: str) -> dict:
                 c = by_letter.get(L)
                 if not c:
                     return {'error': f'option {L} not found', 'had': list(by_letter)}
-                d.click(c['circle_x'], c['y'])
+                d.click(c['circle_x'] or c['x'], c['y'])
                 time.sleep(0.25)
-                tapped.append({'letter': L, 'x': c['circle_x'], 'y': c['y'],
+                tapped.append({'letter': L, 'x': c['circle_x'] or c['x'], 'y': c['y'],
                                'text': c['text'], 'source': 'ocr'})
             # Custom-drawn options (A1/A3/A4) have no `checked`; verify by pixel
             # and retry once, else a swallowed tap silently leaves it unselected.
@@ -158,7 +167,7 @@ def apply(d, answer: str) -> dict:
                       if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
             if missed:
                 for L in missed:
-                    d.click(by_letter[L]['circle_x'], by_letter[L]['y'])
+                    d.click(by_letter[L]['x'], by_letter[L]['y'])
                     time.sleep(0.3)
                 check = screenshot(d)
                 still = [L for L in act['letters']
@@ -193,10 +202,30 @@ def main():
     detect._ocr(screenshot(d))  # load the model once
 
     first = snapshot(d)
+    # "ready" must mean "answerable". On entering the first question the control
+    # tree often has not painted the option rows yet; answering then falls back to
+    # OCR, whose guessed circle x can sit outside the row hot zone — the tap lands
+    # on nothing, the retry repeats the same dead coordinate, and the app moves on
+    # with question 1 blank. So wait for real options before announcing ready.
+    first['options_source'] = None
+    for _ in range(15):
+        tree_opts = dev.locate_choice_buttons(d)
+        if tree_opts and len(tree_opts) >= 2:
+            first['options_source'] = 'tree'
+            break
+        if first.get('options') and len(first['options']) >= 2:
+            first['options_source'] = 'ocr'
+            break
+        time.sleep(0.6)
+        first = snapshot(d)
+    first['can_answer'] = first['options_source'] is not None
+    first['done'] = {'seq': 0, 'index': (first.get('progress') or [None])[0]}
     STATE.write_text(json.dumps(first, ensure_ascii=False, indent=2), encoding='utf-8')
     CURSOR.write_text('0', encoding='utf-8')
     last_progress = first.get('progress')
-    _log(f'ready. ctl={CTL} state={STATE}')
+    if not first['can_answer']:
+        _log('WARN 页面还没渲染出选项行（can_answer=false）—— 不要发答案，等页面变化')
+    _log(f"ready. ctl={CTL} state={STATE} options={first['options_source']}")
 
     while True:
         try:
@@ -237,6 +266,12 @@ def main():
                 snap = snapshot(d)
                 elapsed = round(time.time() - t0, 1)
                 snap['last'] = {'answer': payload, 'elapsed_s': elapsed, **res}
+                # Explicit completion signal. Without it the caller can only
+                # sleep and guess progress, and a fixed 8-9s wait regularly read
+                # the *previous* question's state (answering takes 6-11s).
+                snap['done'] = {'seq': done + 1,
+                                'index': (snap.get('progress') or [None])[0],
+                                'at': time.time()}
                 # If the counter did not move, the tap probably missed — surface
                 # it instead of silently walking through the rest of the set.
                 after = snap.get('progress')

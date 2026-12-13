@@ -59,6 +59,15 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
     # Real widgets win: exact bounds, plus a `checked` flag we can verify.
     # OCR is only needed for the *text*, which the app paints as pixels.
     buttons = dev.locate_choice_buttons(d)
+    if not buttons:
+        # The tree lags a frame behind the screen right after a page turn, and a
+        # question answered in that gap lands nowhere (measured: question 1 left
+        # blank). Wait for the rows before giving up and falling back to OCR.
+        for _ in range(5):
+            time.sleep(0.4)
+            buttons = dev.locate_choice_buttons(d)
+            if buttons:
+                break
     if buttons:
         by_letter = {b['letter']: b for b in buttons}
         tapped = []
@@ -105,7 +114,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
         if not c:
             raise RuntimeError(f'Option {L} not found (got {list(by_letter)})')
         # OCR fallback taps the circled letter left of the text.
-        x, y = c['circle_x'], c['y']
+        x, y = (c['circle_x'] or c['x']), c['y']
         d.click(x, y)
         time.sleep(0.25)
         tapped.append({'letter': L, 'x': x, 'y': y, 'text': c['text']})
@@ -116,7 +125,10 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
     missed = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
     if missed:
         for L in missed:
-            d.click(by_letter[L]['circle_x'], by_letter[L]['y'])
+            # Retry on the other coordinate: if the circle was wrong, the
+            # text centre (full-width row) is the one that still works.
+            b = by_letter[L]
+            d.click(b['x'], b['y'])
             time.sleep(0.3)
         check = screenshot(d)
         still = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
@@ -194,7 +206,8 @@ def question_state(d, img=None, blocks=None):
     if img is None:
         img = screenshot(d)
     cells = detect.locate_options(img, expected_count=6, blocks=blocks)
-    sel = [c['letter'] for c in cells if dev.row_is_selected(img, c['y'], c['circle_x'])]
+    sel = [c['letter'] for c in cells
+           if dev.row_is_selected(img, c['y'], c['circle_x'] or c['x'])]
     return bool(sel), sel, 'pixel-ocr'
 
 
@@ -1032,6 +1045,53 @@ def _find_card_cells(img):
     return cells
 
 
+def _fill_grid(cells, col_tol=70, row_tol=25):
+    """Reconstruct the full grid so unanswered cells are not invisible.
+
+    Unanswered squares are white (or very pale), and `_find_card_cells` looks for
+    non-white blobs — so a blank question simply does not exist in the result.
+    Measured consequence: a whole paper reported 100/100 answered while question 1
+    was empty. Fix: derive the column and row centres from the cells that *were*
+    found, then emit every (row, col) intersection, marking absent ones as blank.
+
+    Risk accepted: if a paper's last row is short, the reconstruction pads it with
+    blanks. Callers sanity-check `total_cells` against the real question count.
+    """
+    if len(cells) < 5:
+        return cells
+
+    def cluster(values, tol):
+        out = []
+        for v in sorted(values):
+            if out and v - out[-1][-1] <= tol:
+                out[-1].append(v)
+            else:
+                out.append([v])
+        return [sum(g) / len(g) for g in out]
+
+    cols = cluster([c['center'][0] for c in cells], col_tol)
+    rows = cluster([c['center'][1] for c in cells], row_tol)
+    if not (2 <= len(cols) <= 12) or not (1 <= len(rows) <= 40):
+        return cells
+
+    grid = []
+    for ry in rows:
+        for cx in cols:
+            near = None
+            for c in cells:
+                if abs(c['center'][1] - ry) <= row_tol and abs(c['center'][0] - cx) <= col_tol:
+                    near = c
+                    break
+            grid.append(near if near else {
+                'center': [int(cx), int(ry)],
+                'status': 'blank',
+                'rgb': [255, 255, 255],
+                'x': int(cx) - 30, 'y': int(ry) - 25, 'w': 60, 'h': 50,
+                'inferred': True,
+            })
+    return grid
+
+
 def _row_major(cells):
     """Sort squares into reading order (row band, then left to right)."""
     if not cells:
@@ -1233,17 +1293,17 @@ def _trim_figure(img, min_width=900):
     # The picture is by far the largest connected blob on a viewer screen.
     n, _lab, stats, _c = cv2.connectedComponentsWithStats(mask, 8)
     if n <= 1:
-        return img
+        return img, False, '整屏都是白的，没找到图片块'
     best = max(range(1, n), key=lambda i: stats[i][4])
     x0, y0, cw, ch, area = stats[best]
     if cw < 60 or ch < 60:
-        return img
+        return img, False, f'最大块只有 {cw}x{ch}，不像图片（可能查看器布局不同）'
     out = img.crop((int(x0), int(y0), int(x0 + cw), int(y0 + ch)))
     if out.width < min_width:
         scale = min_width / float(out.width)
         out = out.resize((int(out.width * scale), int(out.height * scale)),
                          _Image.LANCZOS)
-    return out
+    return out, True, None
 
 
 def cmd_figure(args):
@@ -1288,14 +1348,23 @@ def cmd_figure(args):
 
     if args.detect:
         skipped = []
-        if args.log:
+        if args.log and index is not None:
             p = Path(args.log)
             p.parent.mkdir(parents=True, exist_ok=True)
-            rec = {'index': index, 'reason': '题干含图片', 'ts': int(time.time())}
-            with p.open('a', encoding='utf-8') as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + '\n')
-            skipped = [json.loads(l)['index'] for l in
-                       p.read_text(encoding='utf-8').splitlines() if l.strip()]
+            recs = []
+            if p.exists():
+                recs = [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines()
+                        if l.strip()]
+            # --unskip removes this question: a text-only model that later reads
+            # the image (or the user answering by hand) must be able to clear the
+            # record, otherwise the skip list drifts out of sync with reality.
+            recs = [r for r in recs if r.get('index') != index]
+            if not args.unskip:
+                recs.append({'index': index, 'reason': '题干含图片',
+                             'ts': int(time.time())})
+            p.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in recs),
+                         encoding='utf-8')
+            skipped = [r['index'] for r in recs]
         result['action'] = 'skip'
         result['skipped'] = skipped
         result['hint'] = ('纯文本模型：跳过此题，不要作答；全部答完后告知用户这些题号，'
@@ -1319,7 +1388,10 @@ def cmd_figure(args):
 
     out = Path(args.save)
     out.parent.mkdir(parents=True, exist_ok=True)
-    trimmed = full if args.raw else _trim_figure(full)
+    if args.raw:
+        trimmed, cropped, crop_note = full, False, '--raw 指定保留整屏'
+    else:
+        trimmed, cropped, crop_note = _trim_figure(full)
     trimmed.save(out)
     back = _figure_back(d)
     time.sleep(args.delay)
@@ -1330,6 +1402,10 @@ def cmd_figure(args):
         'image': str(out),
         'image_size': list(trimmed.size),
         'screen_size': list(full.size),
+        # If cropping failed the saved file is the whole screen; say so instead of
+        # handing the model a 1920x1080 blank-margin canvas and calling it an image.
+        'cropped': cropped,
+        'crop_note': crop_note,
         'back': back,
         'back_to_question': bool(after),
         'progress': after,
@@ -1436,6 +1512,7 @@ def cmd_card(args):
         c['status'] = (_classify_by_profile(c['rgb'], profile['colors'], profile['tolerance'])
                        if profile else _classify_block(c['rgb']))
 
+    raw_cells = _fill_grid(raw_cells)
     cells = _number_cells(raw_cells, detect._ocr(img), 1)
 
     # A card is a scrolling grid: one screen holds ~30 questions, so sweep until
@@ -1454,7 +1531,7 @@ def cmd_card(args):
             c['status'] = (_classify_by_profile(c['rgb'], profile['colors'],
                                                 profile['tolerance'])
                            if profile else _classify_block(c['rgb']))
-        got = _number_cells(got, detect._ocr(img), start)
+        got = _number_cells(_fill_grid(got), detect._ocr(img), start)
         for c in got:
             collected.setdefault(c['index'], c)
         sweeps += 1
@@ -1465,6 +1542,9 @@ def cmd_card(args):
     by = {'right': [], 'wrong': [], 'blank': [], 'answered': [], 'unknown': []}
     for c in cells:
         by[c['status']].append(c['index'])
+    # Inferred cells are reconstructed from the grid, not seen; a row cut off by
+    # scrolling also looks "missing", so they must be reported apart from real.
+    inferred = [c['index'] for c in cells if c.get('inferred')]
 
     if args.keep:
         img.save(args.keep)
@@ -1474,6 +1554,7 @@ def cmd_card(args):
         'counts': {k: len(v) for k, v in by.items() if v},
         'wrong': by['wrong'],
         'blank': by['blank'],
+        'inferred_blank': inferred,
         'answered_unmarked': by['answered'],
         'unknown': by['unknown'],
         'cells': [{'index': c['index'], 'status': c['status'],
@@ -1592,7 +1673,7 @@ def cmd_guess(args):
 
     if getattr(args, 'next', False):
         time.sleep(0.3)
-        moved, cur = _progress_moved(d, progress)
+        moved, cur = _progress_moved(d, progress, wait=0.8)
         if moved:
             result['next'] = {'ok': True, 'method': 'auto', 'to': cur}
         else:
@@ -1685,9 +1766,22 @@ NAV_SWIPE = {'next': (1700, 540, 300, 540),   # finger moves left  -> next page
 NAV_TEXT = {'next': ('下一题', '下一页', '下一'), 'prev': ('上一题', '上一页', '上一')}
 
 
-def _progress_moved(d, before):
-    now = dev.read_progress(d)
-    return bool(before and now and now[0] != before[0]), now
+def _progress_moved(d, before, wait=0.0):
+    """Did the question number change? Optionally keep polling for `wait` seconds.
+
+    A fixed sleep-then-check is unreliable: page-turn animation plus view pager
+    settle time varies, so a change that lands 1.2s later was read as a failure —
+    that is how `goto 1` reported "all mechanisms failed" while the tap had in
+    fact worked. Polling costs one dump per tick (cheap) and removes the guess.
+    """
+    deadline = time.time() + wait
+    while True:
+        now = dev.read_progress(d)
+        if before and now and now[0] != before[0]:
+            return True, now
+        if time.time() >= deadline:
+            return False, now
+        time.sleep(0.3)
 
 
 def _screen_fp(d):
@@ -1735,9 +1829,9 @@ def advance(d, direction='next', delay=0.8, allow=('button', 'swipe', 'key')):
         else:
             d.shell(f'input keyevent {NAV_KEY[direction]}')
             tried.append({'method': 'keyevent'})
-        time.sleep(delay)
+        time.sleep(min(delay, 0.4))
         if before is not None:
-            moved, after = _progress_moved(d, before)
+            moved, after = _progress_moved(d, before, wait=max(delay, 1.2))
             via = 'progress'
         else:
             new_fp = _screen_fp(d)
@@ -1784,7 +1878,7 @@ def cmd_now(args):
         time.sleep(0.3)
         # Pattern A: the app advances by itself once an option is chosen. Tapping
         # "下一题" here would skip a question, so check the number first.
-        moved, cur = _progress_moved(d, progress_before)
+        moved, cur = _progress_moved(d, progress_before, wait=0.8)
         if moved:
             result['next'] = {'ok': True, 'method': 'auto', 'to': cur}
             result['progress'] = cur
@@ -1950,6 +2044,8 @@ def main():
     fig.add_argument('--save', default=None, help='大图保存路径（多模态模型用）')
     fig.add_argument('--log', default=None,
                      help='跳过记录 jsonl（配 --detect，用于最后汇报）')
+    fig.add_argument('--unskip', action='store_true',
+                     help='从跳过记录里移除本题（后来答了这题时用）')
     fig.add_argument('--raw', action='store_true',
                      help='保存整屏原图（默认裁剪白边并放大）')
     fig.add_argument('--delay', type=float, default=1.5)

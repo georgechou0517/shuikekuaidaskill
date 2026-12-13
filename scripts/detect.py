@@ -58,7 +58,7 @@ def detect_type(img: Image.Image, blocks: list = None) -> dict:
     labels = [b['text'] for b in blocks if len(b['text']) <= 4]
     if any(t in ('正确', '错误', '对', '错') for t in labels):
         return {'type': 'judge', 'evidence': '正确/错误按钮标签'}
-    if 'X型' in texts or '多选' in texts or '不定项' in texts:
+    if re.search(r'[XＸx×]\s*型', texts) or '多选' in texts or '不定项' in texts:
         return {'type': 'multi', 'evidence': 'X型/多选标记'}
     if re.search(r'[AB]\s*\d?\s*型题', texts):
         return {'type': 'single', 'evidence': 'A/B型题标记'}
@@ -305,7 +305,14 @@ def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = Non
     if kept_cells:
         import statistics
         col_x0 = statistics.median(c['x0'] for c in kept_cells)
-        circle_x = max(int(col_x0 - 87), 20)
+        # Real offset is ~77-81px (text x0 147, circle x 66-70). The old
+        # `max(..., 20)` clamped a failed derivation to x=20 — left of the row
+        # hot zone (x>=26), so the tap landed on nothing and the retry reused the
+        # same dead coordinate. None means "unknown", callers fall back to the
+        # text centre (the whole row is clickable).
+        circle_x = int(col_x0 - 87)
+        if not (45 <= circle_x <= 260):
+            circle_x = None
     else:
         col_x0, circle_x = 0, 70
     out = []
