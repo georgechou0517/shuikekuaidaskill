@@ -291,9 +291,9 @@ def cmd_calibrate(args):
                 scr['w'], scr['h'], scr['ratio']))
     if win.get('hwnd') and not win.get('fullscreen'):
         advice.append(
-            '当前不是 F11 全屏（窗口仍带标题栏/边框{0}）。'
-            '为保证点击精确，请按 F11 进入全屏——实测本机最大化会宽出 8px 导致画面被裁，'
-            'F11 才恰好等于屏幕。'.format(
+            '当前不是 F11 全屏（窗口带标题栏/边框{0}）。不算错，但**布局必须固定**：'
+            '用 Win+←/→ 左右分屏或三分屏，之后不要再改窗口位置和大小。'
+            '非 F11 模式下坐标映射需要校准，本次结果即校准依据。'.format(
                 '，且已超出屏幕' if win.get('oversize') else ''))
     if portrait_app and is_16_9:
         advice.append(
@@ -306,7 +306,8 @@ def cmd_calibrate(args):
         if win.get('minimised'):
             advice.append('MuMu 已最小化：请恢复窗口并按 F11 全屏。')
         if win.get('oversize'):
-            advice.append('MuMu 窗口超出屏幕，截图会被裁：请按 F11 全屏，或调整分辨率。')
+            advice.append('MuMu 窗口超出屏幕，截图会被裁：请按 F11 全屏，'
+                          '或用 Win+←/→ 分屏把窗口放进屏幕内。')
         if not win.get('on_top'):
             advice.append('MuMu 没有显示在最前面：请手动把它切到最前。'
                           '本工具不会抢焦点，以免打断你正在玩的全屏游戏。')
@@ -341,6 +342,368 @@ def cmd_calibrate(args):
             'pairs': pairs[:12],
         },
         'advice': advice,
+    }, ensure_ascii=False, indent=2))
+
+
+def _stem_text(blocks):
+    """Best-guess stem text from OCR blocks (widest non-option line)."""
+    cands = detect.find_stem_blocks(blocks)
+    return max(cands, key=lambda b: b['width'])['text'] if cands else ''
+
+
+def _option_cells(d, img, blocks, count=6):
+    """Option cells with text, same precedence as the tap path."""
+    buttons = dev.locate_choice_buttons(d)
+    ocr_cells = detect.locate_options(img, expected_count=count, blocks=blocks)
+    if buttons:
+        for b in buttons:
+            i = ord(b['letter']) - 65
+            b['text'] = ocr_cells[i]['text'] if i < len(ocr_cells) else ''
+        return buttons, 'tree'
+    return ocr_cells, 'ocr'
+
+
+def cmd_probe(args):
+    """First-question tap probe: does a tap actually stick?
+
+    Verifies the whole chain (screenshot->coords->tap->visual state) on the very
+    first question instead of trusting calibration output. Three outcomes:
+
+      * `jumped`   — the app auto-advanced, so the tap landed; nothing to check.
+      * `selected` — the option is visibly chosen; the environment is sound.
+      * neither    — the tap vanished; calibration is required.
+
+    Note it taps a real option, which may set a wrong answer. The normal flow
+    re-taps the correct one immediately after, which overwrites it (radio
+    buttons replace). On auto-advancing apps the first answer stays — accepted
+    cost of probing.
+    """
+    root, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    if not detect.is_quiz_page(img, blocks):
+        raise RuntimeError('Not on a quiz page; open the first question first.')
+
+    before = dev.read_progress(d)
+    qtype = args.type or detect.detect_type(img, blocks)['type']
+    letter = (args.letter or 'A').upper()
+
+    tapped = None
+    if qtype == 'judge':
+        loc = detect.locate_judge(img, flip=args.flip, blocks=blocks)
+        x, y = loc['correct']
+        d.click(x, y)
+        tapped = {'target': 'judge:正确', 'x': x, 'y': y}
+    else:
+        cells, source = _option_cells(d, img, blocks, args.count)
+        if not cells:
+            raise RuntimeError('No option cells found; cannot probe.')
+        cell = next((c for c in cells if c['letter'] == letter), cells[0])
+        x = cell.get('x', cell.get('circle_x'))
+        y = cell['y']
+        d.click(x, y)
+        tapped = {'letter': cell['letter'], 'x': x, 'y': y, 'source': source}
+
+    time.sleep(args.delay)
+    after_img = screenshot(d)
+    after_blocks = detect._ocr(after_img)
+    after = dev.read_progress(d)
+    jumped = bool(before and after and after[0] != before[0])
+
+    answered, sel, via = (False, [], None)
+    if not jumped:
+        answered, sel, via = question_state(d, after_img, after_blocks)
+
+    result = {
+        'serial': serial,
+        'qtype': qtype,
+        'tapped': tapped,
+        'progress_before': before,
+        'progress_after': after,
+        'jumped': jumped,
+        'selected': answered,
+        'selected_letters': sel,
+        'detected_via': via,
+        'need_calibration': (not jumped) and (not answered),
+    }
+    if args.keep:
+        after_img.save(args.keep)
+        result['screenshot'] = args.keep
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+RECORD_FONT_CANDIDATES = (
+    r'C:\Windows\Fonts\msyh.ttc',
+    r'C:\Windows\Fonts\simhei.ttf',
+    r'C:\Windows\Fonts\simsun.ttc',
+)
+
+
+def _record_font(size=34):
+    from PIL import ImageFont
+    for p in RECORD_FONT_CANDIDATES:
+        if Path(p).exists():
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _record_paths(out: Path):
+    return out.with_suffix('.jsonl'), out.parent / (out.stem + '_pages')
+
+
+def cmd_record(args):
+    """Append the current question to a question bank.
+
+    Two layouts, chosen with --mode:
+      txt — one readable block per question (stem, options, answer text)
+      pdf — each page is the real screenshot with the answer printed beneath;
+            images are collected now and merged on `record --build`
+
+    Always stores the answer as OPTION TEXT, not just the letter: letters are
+    meaningless once options are shuffled, and the follow-up review/retake flow
+    matches by text.
+    """
+    out = Path(args.out)
+    jsonl, pages = _record_paths(out)
+
+    if args.build:
+        return _build_pdf(out, jsonl, pages, args)
+
+    root, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    if not detect.is_quiz_page(img, blocks):
+        raise RuntimeError('Not on a quiz page; nothing to record.')
+
+    qtype = args.type or detect.detect_type(img, blocks)['type']
+    cells, source = _option_cells(d, img, blocks, args.count)
+    progress = dev.read_progress(d)
+    index = progress[0] if progress else None
+    stem = _stem_text(blocks)
+
+    letters = [x.strip().upper() for x in (args.answer or '').replace(',', '').split()
+               if x.strip()] if args.answer else []
+    by_letter = {c['letter']: c for c in cells}
+    answer_text = ' / '.join(
+        (by_letter.get(L, {}).get('text') or '').strip() for L in letters
+    ).strip(' /')
+
+    rec = {
+        'index': index,
+        'type': qtype,
+        'stem': stem,
+        'options': [{'letter': c['letter'], 'text': (c.get('text') or '').strip()}
+                    for c in cells],
+        'answer_letters': letters,
+        'answer_text': answer_text,
+        'options_source': source,
+        'ts': int(time.time()),
+    }
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    jsonl.open('a', encoding='utf-8')  # touch
+    if args.mode == 'pdf':
+        pages.mkdir(parents=True, exist_ok=True)
+        n = sum(1 for _ in jsonl.open(encoding='utf-8')) + 1
+        name = f'{n:04d}.png'
+        img.save(pages / name)
+        rec['page'] = name
+
+    with jsonl.open('a', encoding='utf-8') as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+
+    if args.mode == 'txt':
+        block = _txt_block(rec)
+        with out.open('a', encoding='utf-8') as f:
+            f.write(block)
+
+    print(json.dumps({
+        'saved': str(out if args.mode == 'txt' else jsonl),
+        'mode': args.mode,
+        'question': rec,
+        'total': sum(1 for _ in jsonl.open(encoding='utf-8')),
+        'hint': ('run `record --out ... --build` to merge pages into PDF'
+                 if args.mode == 'pdf' else None),
+    }, ensure_ascii=False, indent=2))
+
+
+def _txt_block(rec: dict) -> str:
+    lines = [f"#{rec['index']}  [{rec['type']}]" if rec.get('index') else f"[{rec['type']}]",
+             f"题干：{rec['stem']}"]
+    for o in rec['options']:
+        lines.append(f"  {o['letter']}. {o['text']}")
+    ans = rec.get('answer_text') or '(未记录)'
+    letters = ''.join(rec.get('answer_letters') or [])
+    lines.append(f"答案：{letters}  {ans}".rstrip())
+    lines.append('-' * 60)
+    return '\n'.join(lines) + '\n'
+
+
+def _build_pdf(out: Path, jsonl: Path, pages: Path, args):
+    """Merge collected screenshots into one PDF, answer printed under each."""
+    from PIL import Image, ImageDraw
+    if not jsonl.exists():
+        raise RuntimeError(f'No records at {jsonl}')
+    recs = [json.loads(l) for l in jsonl.read_text(encoding='utf-8').splitlines() if l.strip()]
+    frames = []
+    font = _record_font(34)
+    for rec in recs:
+        p = pages / rec.get('page', '')
+        if not rec.get('page') or not p.exists():
+            continue
+        im = Image.open(p).convert('RGB')
+        # normalise width so the PDF has a consistent page shape
+        target_w = 1240
+        if im.width != target_w:
+            im = im.resize((target_w, int(im.height * target_w / im.width)))
+        bar_h = 120 if rec.get('answer_text') else 60
+        canvas = Image.new('RGB', (im.width, im.height + bar_h), 'white')
+        canvas.paste(im, (0, 0))
+        d = ImageDraw.Draw(canvas)
+        letters = ''.join(rec.get('answer_letters') or [])
+        head = f"#{rec.get('index') or '?'}  {rec.get('type', '')}"
+        d.text((16, im.height + 8), head, fill='black', font=font)
+        if rec.get('answer_text'):
+            d.text((16, im.height + 56), f"答案 {letters}：{rec['answer_text']}",
+                   fill='black', font=font)
+        frames.append(canvas)
+    if not frames:
+        raise RuntimeError('No page images found; record with --mode pdf first.')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(out, 'PDF', save_all=True, append_images=frames[1:], resolution=150)
+    print(json.dumps({'pdf': str(out), 'pages': len(frames),
+                      'size_kb': round(out.stat().st_size / 1024)}, ensure_ascii=False))
+
+
+CORRECT_PAT = re.compile(
+    r'(?:正确答案|参考答案|标准答案|(?<!我的)答案)\s*[:：]?\s*'
+    r'([A-Ea-e](?:\s*[,，、]?\s*[A-Ea-e]){0,4})')
+SCORE_PAT = re.compile(r'(?:得分|分数|成绩|总得分)\D{0,6}(\d+(?:\.\d+)?)')
+REVIEW_KEYWORDS = ('查看答案', '查看解析', '试题解析', '全部解析', '错题解析',
+                   '答案与解析', '查看解析与答案', '解析')
+
+
+def _letters_only(text: str) -> str:
+    """'A、C' / 'A, c' / 'A B' -> 'AC'."""
+    return re.sub(r'[^A-E]', '', (text or '').upper())
+
+
+def cmd_score(args):
+    """Read the score shown after submitting (OCR, with a screenshot fallback)."""
+    _, _, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    text = ' '.join(b['text'] for b in blocks)
+    m = SCORE_PAT.search(text)
+    if args.keep:
+        img.save(args.keep)
+    out = {
+        'score': m.group(1) if m else None,
+        'text_excerpt': text[:300],
+        'hint': None if m else 'score not found by OCR; check the screenshot',
+    }
+    if args.keep:
+        out['screenshot'] = args.keep
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_goto(args):
+    """Walk to a given question index with 上一题/下一题."""
+    _, _, d = get_device(args.vmindex)
+    start = dev.read_progress(d)
+    if not start:
+        raise RuntimeError('Progress not readable; open the paper first.')
+    cur = start[0]
+    for _ in range(args.max_steps):
+        if cur == args.index:
+            print(json.dumps({'ok': True, 'index': cur, 'from': start[0]},
+                             ensure_ascii=False))
+            return
+        btn = '上一题' if cur > args.index else '下一题'
+        hit = dev.click_button(d, (btn,))
+        if hit['via'] == 'none':
+            raise RuntimeError(f'{btn} not found; cannot reach {args.index} '
+                               f'(stuck at {cur})')
+        time.sleep(args.delay)
+        nxt = dev.read_progress(d)
+        if not nxt or nxt[0] == cur:
+            raise RuntimeError(f'stuck at {cur}: progress did not change')
+        cur = nxt[0]
+    raise RuntimeError(f'gave up after {args.max_steps} steps (at {cur})')
+
+
+def cmd_review(args):
+    """After submitting, open the answer-review screen and record correct answers.
+
+    Many papers expose a "查看答案/解析" entry once submitted. We click it (tree
+    first), confirm we actually landed on a review screen, then walk the pages
+    and read `正确答案：X` for each. Reports `supported: false` when there is no
+    such entry — the caller then falls back to the score-based strategy.
+    """
+    out = Path(args.out) if args.out else None
+    _, _, d = get_device(args.vmindex)
+
+    hit = {'via': 'none'}
+    for kw in REVIEW_KEYWORDS:
+        hit = dev.click_button(d, (kw,))
+        if hit['via'] != 'none':
+            break
+    time.sleep(args.delay)
+
+    img = screenshot(d)
+    blocks = detect._ocr(img)
+    text = ' '.join(b['text'] for b in blocks)
+    landed = ('答案' in text) or ('解析' in text) or ('正确' in text)
+    if hit['via'] == 'none' or not landed:
+        print(json.dumps({
+            'supported': False,
+            'entry_clicked': hit,
+            'view_text': text[:200],
+            'hint': 'no answer-review entry found; use the score-based strategy '
+                    '(mark suspects, search again, retake)',
+        }, ensure_ascii=False, indent=2))
+        return
+
+    records, missed = [], 0
+    for _ in range(args.limit):
+        img = screenshot(d)
+        blocks = detect._ocr(img)
+        page_text = ' '.join(b['text'] for b in blocks)
+        m = CORRECT_PAT.search(page_text)
+        prog = dev.read_progress(d)
+        letters = _letters_only(m.group(1)) if m else None
+        if letters == '':
+            letters = None
+        records.append({
+            'index': prog[0] if prog else None,
+            'correct_letters': letters,
+            'sample': page_text[:120],
+        })
+        if not letters:
+            missed += 1
+        nxt = dev.click_button(d, ('下一题', '下一页'))
+        if nxt['via'] == 'none':
+            break
+        time.sleep(args.delay)
+
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open('a', encoding='utf-8') as f:
+            for r in records:
+                f.write(json.dumps(r, ensure_ascii=False) + '\n')
+
+    print(json.dumps({
+        'supported': True,
+        'entry_clicked': hit,
+        'pages': len(records),
+        'unparsed': missed,
+        'records': records[:20],
+        'saved': str(out) if out else None,
+        'hint': None if not missed else
+        'some pages had no "正确答案" pattern; verify layout or parse manually',
     }, ensure_ascii=False, indent=2))
 
 
@@ -550,6 +913,26 @@ def main():
                      help='max median offset in px to count as accurate')
     cal.set_defaults(func=cmd_calibrate)
 
+    pr = sub.add_parser('probe',
+                        help='tap the first question once and verify the tap stuck')
+    pr.add_argument('--letter', default='A', help='option to probe (default A)')
+    pr.add_argument('--count', type=int, default=6)
+    pr.add_argument('--type', default=None)
+    pr.add_argument('--flip', action='store_true', help='judge: headers swapped')
+    pr.add_argument('--delay', type=float, default=0.5)
+    pr.add_argument('--keep', default=None, help='save post-tap screenshot here')
+    pr.set_defaults(func=cmd_probe)
+
+    rec = sub.add_parser('record',
+                         help='append current question to a bank (txt/pdf)')
+    rec.add_argument('--out', required=True, help='bank.txt / bank.pdf')
+    rec.add_argument('--mode', choices=('txt', 'pdf'), default='txt')
+    rec.add_argument('--answer', default='', help='letters just answered, e.g. A or AB')
+    rec.add_argument('--count', type=int, default=6)
+    rec.add_argument('--type', default=None)
+    rec.add_argument('--build', action='store_true', help='merge collected pages into PDF')
+    rec.set_defaults(func=cmd_record)
+
     sc = sub.add_parser('scan',
                         help='walk the paper, stop at the first BLANK question '
                              '(report only, never answers)')
@@ -559,10 +942,27 @@ def main():
                     help='max questions to walk before giving up')
     sc.set_defaults(func=cmd_scan)
 
-    sub_p = sub.add_parser('submit', help='click 交卷 and confirm (opt-in only)')
-    sub_p.add_argument('--delay', type=float, default=1.0)
-    sub_p.add_argument('--after', help='optional path to save post-submit screenshot')
-    sub_p.set_defaults(func=cmd_submit)
+    su = sub.add_parser('submit', help='click 交卷 and confirm (opt-in only)')
+    su.add_argument('--delay', type=float, default=1.0)
+    su.add_argument('--after', help='optional path to save post-submit screenshot')
+    su.set_defaults(func=cmd_submit)
+
+    sco = sub.add_parser('score', help='read the score after submitting')
+    sco.add_argument('--keep', default=None, help='save screenshot here')
+    sco.set_defaults(func=cmd_score)
+
+    gt = sub.add_parser('goto', help='walk to a given question index')
+    gt.add_argument('index', type=int)
+    gt.add_argument('--delay', type=float, default=0.8)
+    gt.add_argument('--max-steps', type=int, default=150)
+    gt.set_defaults(func=cmd_goto)
+
+    rv = sub.add_parser('review',
+                        help='after submit: open answer view and record correct answers')
+    rv.add_argument('--out', default=None, help='append records to this jsonl')
+    rv.add_argument('--limit', type=int, default=120)
+    rv.add_argument('--delay', type=float, default=1.0)
+    rv.set_defaults(func=cmd_review)
 
     args = p.parse_args()
     args.func(args)

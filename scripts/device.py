@@ -335,8 +335,8 @@ def grab_windows(d: u2.Device):
     u32 = ctypes.windll.user32
     if u32.IsIconic(hwnd):
         raise RuntimeError(
-            'MuMu 窗口已最小化，无法截图。请恢复窗口后按 F11 进入全屏'
-            '（F11 全屏时画面与屏幕 1:1，点击最准）。')
+            'MuMu 窗口已最小化，无法截图。请恢复窗口——建议 F11 全屏（1:1 最准），'
+            '或用 Win+←/→ 分屏并把窗口固定在不变的位置。')
 
     wr = wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(wr))
@@ -361,7 +361,8 @@ def grab_windows(d: u2.Device):
         raise RuntimeError(
             'MuMu 的窗口超出了所在屏幕范围（{0}x{1} 窗口 @ ({2},{3})，该屏 {4}x{5}）。'
             '截图会被屏幕边界裁掉、坐标也会偏，因此已停止。\n'
-            '请按 F11 进入全屏——实测 F11 的 client 恰好等于屏幕，最大化反而会宽出几像素。'.format(
+            '请按 F11 全屏，或用 Win+←/→ 分屏把窗口固定在该屏之内——'
+            'F11 的 client 恰好等于屏幕，最大化反而会宽出几像素。'.format(
                 w, h, base.x, base.y, mw, mh))
 
     # 1) PrintWindow — free of overlap, but MuMu paints via Qt/GPU and usually
