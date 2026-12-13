@@ -509,6 +509,7 @@ def cmd_record(args):
         'answer_letters': letters,
         'answer_text': answer_text,
         'options_source': source,
+        'figure': args.figure,
         'ts': int(time.time()),
     }
 
@@ -564,6 +565,8 @@ def _txt_block(rec: dict) -> str:
     lines = [head, f"题干：{rec['stem']}"]
     for o in rec['options']:
         lines.append(f"  {o['letter']}. {o['text']}")
+    if rec.get('figure'):
+        lines.append(f"  [含图] {rec['figure']}")
     ans = rec.get('answer_text') or '(未记录)'
     letters = ''.join(rec.get('answer_letters') or [])
     lines.append(f"答案：{letters}  {ans}".rstrip())
@@ -602,6 +605,25 @@ def _build_pdf(out: Path, jsonl: Path, pages: Path):
             d.text((16, im.height + 56), f"答案 {letters}：{rec['answer_text']}",
                    fill='black', font=font)
         frames.append(canvas)
+
+        # The stem thumbnail is unreadable in the screenshot; the zoomed copy is
+        # what the user actually needs for image questions, so give it its own
+        # page instead of shrinking it next to the answer line.
+        figp = rec.get('figure')
+        if figp and Path(figp).exists():
+            try:
+                fim = Image.open(figp).convert('RGB')
+                if fim.width != target_w:
+                    fim = fim.resize((target_w, int(fim.height * target_w / fim.width)))
+                pad = 66
+                cv = Image.new('RGB', (fim.width, fim.height + pad), 'white')
+                cv.paste(fim, (0, 0))
+                ImageDraw.Draw(cv).text(
+                    (16, fim.height + 14), f"#{rec.get('index') or '?'} 题图",
+                    fill='black', font=font)
+                frames.append(cv)
+            except Exception:
+                pass
     if not frames:
         raise RuntimeError('No page images found; record with --mode pdf first.')
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1472,6 +1494,102 @@ def cmd_card(args):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+GUESS_STATE = Path.home() / '.shuikekuaida_last_guess.json'
+
+
+def _multi_upper(n):
+    """Upper bound for how many options to pick in a multi-choice question.
+
+    The rule of thumb users expect: 5 options → 2..4, 4 options → 2..3,
+    otherwise 2..4 capped below "select all" (picking everything is never right
+    and makes the pattern trivial to spot).
+    """
+    if n <= 2:
+        return n
+    return min(n - 1, 4) if n >= 5 else min(n, 3)
+
+
+def cmd_guess(args):
+    """蒙题：随机选，但不要形成规律。
+
+    Reads nothing from the knowledge base or the network — this is the "I have no
+    idea, just don't leave it blank" mode. Still has to be *right* about the type:
+    picking one letter on a multi-answer question scores zero, so the type comes
+    from the on-screen tag (overridable with --type).
+
+    Anti-pattern rule: the pick must differ from the previous question's pick,
+    otherwise a run of 100 questions degenerates into "B B B B …". For judge
+    questions only two answers exist, so an immediate repeat is unavoidable and
+    allowed.
+    """
+    import random
+    _, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect.strip_watermarks(detect._ocr(img))
+    if not detect.is_quiz_page(img, blocks):
+        raise RuntimeError('Not on a quiz page; open a question first.')
+
+    qtype = args.type or detect.detect_type(img, blocks)['type']
+    progress = dev.read_progress(d)
+    index = progress[0] if progress else None
+
+    prev = None
+    try:
+        prev = json.loads(GUESS_STATE.read_text(encoding='utf-8'))
+    except Exception:
+        pass
+
+    result = {'serial': serial, 'index': index, 'type': qtype,
+              'previous_pick': (prev or {}).get('pick')}
+
+    if qtype == 'judge':
+        pick = random.choice(['正确', '错误'])
+        # Two options only: repeating is unavoidable, so it is not blocked.
+        result['pick'] = pick
+        result['tap'] = tap_judge(d, img, pick == '正确', args.flip, blocks)
+        chosen = [pick]
+    else:
+        cells, source = _option_cells(d, img, blocks, args.count)
+        n = len(cells)
+        if n < 2:
+            raise RuntimeError(f'只找到 {n} 个选项，无法蒙。先 inspect 看看页面。')
+        upper = _multi_upper(n) if qtype == 'multi' else 1
+        lower = 2 if qtype == 'multi' else 1
+        previous = (prev or {}).get('pick') or []
+        chosen_idx = None
+        for _ in range(20):
+            k = random.randint(lower, upper)
+            trial = sorted(random.sample(range(n), k))
+            if [chr(65 + i) for i in trial] != previous:
+                chosen_idx = trial
+                break
+        if chosen_idx is None:                 # every try matched the last pick
+            chosen_idx = trial
+        letters = [chr(65 + i) for i in chosen_idx]
+        result.update({'pick': letters, 'option_count': n,
+                       'options_source': source})
+        result['tap'] = tap_single_or_multi(d, img, letters, n, blocks)
+        chosen = letters
+
+    try:
+        GUESS_STATE.write_text(json.dumps(
+            {'index': index, 'pick': chosen, 'ts': int(time.time())},
+            ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+
+    if getattr(args, 'next', False):
+        time.sleep(0.3)
+        moved, cur = _progress_moved(d, progress)
+        if moved:
+            result['next'] = {'ok': True, 'method': 'auto', 'to': cur}
+        else:
+            result['next'] = advance(d, 'next', getattr(args, 'delay', 1.2))
+        result['progress'] = dev.read_progress(d)
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 def cmd_scan(args):
     """Walk the paper and stop at the first question with nothing selected.
 
@@ -1784,6 +1902,8 @@ def main():
     rec.add_argument('--answer', default='', help='letters just answered, e.g. A or AB')
     rec.add_argument('--count', type=int, default=6)
     rec.add_argument('--type', default=None)
+    rec.add_argument('--figure', default=None,
+                     help='这道题的大图路径（figure --save 存下来的），PDF 会附一页')
     rec.add_argument('--build', action='store_true', help='merge collected pages into PDF')
     rec.set_defaults(func=cmd_record)
 
@@ -1801,6 +1921,15 @@ def main():
     lt.add_argument('--out', required=True, help='bank.jsonl / bank.txt / bank.pdf')
     lt.add_argument('--limit', type=int, default=40)
     lt.set_defaults(func=cmd_lint)
+
+    gs = sub.add_parser('guess',
+                        help='蒙题：按题型随机选，避开与上一题相同的组合')
+    gs.add_argument('--type', default=None, help='single|multi|judge 强制题型')
+    gs.add_argument('--count', type=int, default=6)
+    gs.add_argument('--flip', action='store_true')
+    gs.add_argument('--next', action='store_true', help='答完立刻翻页')
+    gs.add_argument('--delay', type=float, default=1.2)
+    gs.set_defaults(func=cmd_guess)
 
     fig = sub.add_parser('figure',
                          help='题干内嵌图片：检测 / 点开大图 / 返回题干')
