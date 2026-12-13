@@ -1471,26 +1471,33 @@ def cmd_figure(args):
         return
 
     # --- capture the full-size image ---
-    d.click(cx, cy)
-    # The viewer needs a moment to load: a fixed 1.5s wait regularly captured the
-    # frame *before* the switch, so a tap that had worked was reported as failed.
-    # Poll instead — the question counter disappears the moment the viewer opens,
-    # and reading it costs far less than a full OCR pass.
+    # The thumbnail is an ImageSpan inside a custom-drawn stem: the control tree
+    # exposes no node for it at all, and its hit area is exactly the picture's
+    # pixels. Measured on the A4 question: dead 16px to the left of the box,
+    # dead on the text, dead on the blank space right of it — only inside works.
+    # So if the centre misses, try other points inside the box before giving up.
+    candidates = [(cx, cy),
+                  (x0 + (x1 - x0) // 3, y0 + (y1 - y0) // 2),
+                  (x0 + 2 * (x1 - x0) // 3, y0 + (y1 - y0) // 2),
+                  (x0 + (x1 - x0) // 2, y0 + (y1 - y0) // 3)]
     full = screenshot(d)
     opened = False
-    for i in range(8):
-        time.sleep(0.5)
-        if dev.read_progress(d) is None:
-            full = screenshot(d)
-            opened = not detect.is_quiz_page(full, detect._ocr(full))
-            if opened:
+    hits = []
+    for px, py in candidates:
+        if dev.read_progress(d) is None:      # already inside the viewer
+            opened = True
+            break
+        d.click(px, py)
+        hits.append([px, py])
+        for _ in range(5):
+            time.sleep(0.5)
+            if dev.read_progress(d) is None:
+                full = screenshot(d)
+                opened = not detect.is_quiz_page(full, detect._ocr(full))
                 break
-            continue
-        if i >= 3:                       # no counter change after ~2s: verify by OCR
-            full = screenshot(d)
-            if not detect.is_quiz_page(full, detect._ocr(full)):
-                opened = True
-                break
+        if opened:
+            break
+    result['tapped_points'] = hits
     if not opened:
         result['opened'] = False
         result['hint'] = ('点了缩略图但没进入大图（可能坐标偏了）。'
