@@ -1077,7 +1077,11 @@ def _load_profile(path):
     what the colours mean, how many columns — lives here.
     """
     p = json.loads(Path(path).read_text(encoding='utf-8'))
-    p.setdefault('entry_icon', [1884, 82])
+    if 'entry_icon' not in p:
+        raise RuntimeError(
+            'profile 缺少 entry_icon。答题卡按钮每个平台位置都不一样'
+            '（右上角 / 底部工具栏 / 设置里 / 根本没有），不能默认。'
+            '先用 `ui` 找到入口控件的 center 坐标再填进来。')
     p.setdefault('entry_markers', list(CARD_MARKERS))
     p.setdefault('tolerance', 40)
     p.setdefault('colors', {})
@@ -1101,12 +1105,13 @@ def cmd_card(args):
     """Read the answer card: which questions are right / wrong / blank.
 
     ---------------------------------------------------------------- 中文说明
-    ⚠️ 内置的颜色与入口坐标是**人卫 App 的实测值**（见 platforms/人卫.md），
-    只作**示例**。换平台不要改这个文件里的常量，改用 `--profile` 传一份 JSON：
+    ⚠️ 内置的颜色是**人卫 App 的实测值**（见 platforms/人卫.md），只作**示例**。
+    **入口位置没有任何默认值**——各平台差别极大（右上角/底部工具栏/菜单里/根本没有），
+    本命令不会去猜。换平台不要改这个文件，改用 `--profile` 传一份 JSON：
 
         {
           "platform": "某平台",
-          "entry_icon": [1884, 82],          // 打开答题卡的图标坐标
+          "entry_icon": [1884, 82],          // 打开答题卡的图标坐标（必填，来自 ui）
           "entry_markers": ["题目列表"],      // 出现这些字说明已经打开了
           "columns": 5,                       // 网格列数（只影响可读性）
           "tolerance": 40,                    // 颜色容差
@@ -1122,28 +1127,41 @@ def cmd_card(args):
     ----------------------------------------------------------------
     """
     profile = _load_profile(args.profile) if args.profile else None
-    entry_x, entry_y = (profile['entry_icon'] if profile else (args.icon_x, args.icon_y))
     markers = profile['entry_markers'] if profile else CARD_MARKERS
+    # Where the entry lives is a per-platform fact, never a default. Only two
+    # sources are trusted: an explicit profile, or an explicit --icon-x/--icon-y
+    # that the caller got from `ui`. No guessing at (1884,82)-style corners —
+    # some apps put it bottom-left, some in a menu, some have no card at all.
+    if profile:
+        entry = tuple(profile['entry_icon'])
+    elif args.icon_x is not None and args.icon_y is not None:
+        entry = (args.icon_x, args.icon_y)
+    else:
+        entry = None
 
     _, _, d = get_device(args.vmindex)
     img = screenshot(d)
     text = ' '.join(b['text'] for b in detect._ocr(img))
     if not any(k in text for k in markers):
-        opened = False
-        for x, y in ((entry_x, entry_y), (1884, 82), (1831, 82)):
-            d.click(x, y)
-            time.sleep(args.delay)
-            img = screenshot(d)
-            text = ' '.join(b['text'] for b in detect._ocr(img))
-            if any(k in text for k in markers):
-                opened = True
-                break
-        if not opened:
+        if entry is None:
             raise RuntimeError(
-                '答题卡没有打开：界面里没有 ' + ' / '.join(markers) + ' 这些字样。\n'
-                '可能这个平台没有答题卡，或入口不在默认坐标。'
-                '先用 `ui` 找入口、`tap` 点开，再回到这里重试；'
-                '或者按 --dump-colors 的说明做一份 profile。')
+                '当前不在答题卡界面，且没有指定入口位置。\n'
+                '答题卡按钮的位置各平台完全不同（右上角 / 底部工具栏 / 菜单里），\n'
+                '也可能这个平台根本没有答题卡，所以本工具不会去猜坐标。\n\n'
+                '按顺序做：\n'
+                '  1) `answer.py ui`            找到可点控件，判断哪个是答题卡入口\n'
+                '  2) `answer.py tap --x .. --y ..`  点开并确认出现题号网格\n'
+                '  3) 重新执行本命令（已在答题卡时会直接解析）\n'
+                '或者用 --icon-x/--icon-y 指定坐标，或写 profile（推荐，可复用）。')
+        d.click(entry[0], entry[1])
+        time.sleep(args.delay)
+        img = screenshot(d)
+        text = ' '.join(b['text'] for b in detect._ocr(img))
+        if not any(k in text for k in markers):
+            raise RuntimeError(
+                f'点了 ({entry[0]},{entry[1]}) 但没有出现答题卡，界面里没有 '
+                + ' / '.join(markers) + ' 这些字样。'
+                '换一个候选，或用 `ui` 重新确认入口；也可能这个平台没有答题卡。')
 
     # Numbering only starts at 1 if the grid is at the top. A card reopens where
     # it was left (and may already be open), so always scroll up first. A 100
@@ -1560,9 +1578,9 @@ def main():
                         help='read the answer card: right/wrong/blank per question')
     cd.add_argument('--jump', default='no',
                     help='first-wrong | first-blank | 题号 | no')
-    cd.add_argument('--icon-x', type=int, default=1884,
-                    help='titlebar icon that opens the card')
-    cd.add_argument('--icon-y', type=int, default=82)
+    cd.add_argument('--icon-x', type=int, default=None,
+                    help='答题卡入口的 x 坐标（来自 ui；不填则要求已在答题卡或给 profile）')
+    cd.add_argument('--icon-y', type=int, default=None)
     cd.add_argument('--delay', type=float, default=1.2)
     cd.add_argument('--scroll', action='store_true',
                     help='swipe through the whole card (more than one screen)')
