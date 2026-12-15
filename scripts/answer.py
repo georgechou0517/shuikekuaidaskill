@@ -1728,6 +1728,178 @@ def _multi_upper(n):
     return n - 1
 
 
+def _norm_text(t):
+    """Normalize a stem/option for cross-paper matching.
+
+    Second attempts reshuffle question AND option order, so neither index nor
+    letter may be trusted — only the text. Strip whitespace/punctuation and a
+    leading question number so OCR noise and "1." vs "1、" do not break matches.
+    """
+    t = (t or '').strip()
+    t = re.sub(r'[\s\u3000]+', '', t)
+    t = re.sub(r'[，,。.、；;：:（）()【】\[\]…—\-·“”"‘’\']', '', t)
+    t = re.sub(r'^\d+[\.、．]', '', t)
+    return t
+
+
+def _load_bank(path):
+    """Read a question bank in either the .txt or .jsonl format that `record` writes."""
+    p = Path(path)
+    if not p.exists():
+        raise RuntimeError(f'题库不存在: {p}')
+    if p.suffix.lower() in ('.jsonl', '.json'):
+        out = []
+        for l in p.read_text(encoding='utf-8').splitlines():
+            if l.strip():
+                r = json.loads(l)
+                out.append({'index': r.get('index'), 'kind': r.get('kind') or '',
+                            'stem': r.get('stem') or '',
+                            'options': r.get('options') or [],
+                            'answer_letters': r.get('answer_letters') or [],
+                            'answer_text': r.get('answer_text') or ''})
+        return out
+    # txt: "#1  [单选] / 题干：... / A. ... / 答案：B  text / ----"
+    out, cur = [], None
+    for raw in p.read_text(encoding='utf-8').splitlines():
+        line = raw.rstrip()
+        if not line.strip() or set(line.strip()) <= set('-—= '):
+            continue
+        m = re.match(r'^#\s*(\d+)\s*(?:\[([^\]]+)\])?', line)
+        if m:
+            cur = {'index': int(m.group(1)), 'kind': (m.group(2) or '').strip(),
+                   'stem': '', 'options': [], 'answer_letters': [], 'answer_text': ''}
+            out.append(cur)
+            continue
+        if cur is None:
+            continue
+        if line.startswith('题干：') or line.startswith('题干:'):
+            cur['stem'] = line.split('：', 1)[1] if '：' in line else line.split(':', 1)[1]
+            continue
+        m = re.match(r'^\s*([A-E])[\.、．]\s*(.*)$', line)
+        if m:
+            cur['options'].append({'letter': m.group(1), 'text': m.group(2).strip()})
+            continue
+        if line.strip().startswith('[含图]'):
+            cur['figure'] = line.split(']', 1)[-1].strip()
+            continue
+        m = re.match(r'^\s*答案[：:]\s*(.*)$', line)
+        if m:
+            body = m.group(1).strip()
+            # 字母段必须与正文由空白隔开：原来 [A-Ea-e、,，\s]* 会把正文的
+            # 前导 "A3，A11同等表达" 吃成第二个 A（第 15 条就是这么错的）。
+            mm = re.match(r'^([A-E](?:[、,，]?[A-E])*)\s+(.+)$', body)
+            if mm:
+                cur['answer_letters'] = [c for c in dict.fromkeys(mm.group(1)) if c.isalpha()]
+                cur['answer_text'] = mm.group(2).strip()
+            elif re.fullmatch(r'[A-E](?:[、,，]?[A-E])*', body):
+                cur['answer_letters'] = [c for c in dict.fromkeys(body) if c.isalpha()]
+                cur['answer_text'] = ''
+            else:
+                cur['answer_text'] = body
+    return out
+
+
+def _text_sim(a, b):
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def _match_bank(bank, stem, opts):
+    """Best bank entry for the current page: option contents 75% + stem 25%."""
+    ns = _norm_text(stem)
+    cur = [_norm_text(o['text']) for o in opts if o.get('text')]
+    best = None
+    for e in bank:
+        bo = [_norm_text(o['text']) for o in e['options'] if o.get('text')]
+        if cur and bo:
+            osim = sum(max(_text_sim(c, b) for b in bo) for c in cur) / len(cur)
+        else:
+            osim = 0.0
+        ssim = _text_sim(ns, _norm_text(e['stem'])) if ns and e.get('stem') else 0.0
+        score = osim * 0.75 + ssim * 0.25
+        if best is None or score > best[0]:
+            best = (score, ssim, osim, e)
+    return best
+
+
+def cmd_bank(args):
+    """题库答题：按「内容」找答案并映射到当前页面选项字母。
+
+    第二次/之后的作答，题序和选项顺序都会变 —— 字母（题库里的 B）和题号都不能用。
+    本命令拿当前页题干+选项去题库里找最像的一条，再取题库的 answer_text
+    （选项内容），在当前页选项里按文本找到它现在的位置，输出当前页字母。
+
+    用法：bank --file 题库.txt  → 得到 answer_letters → now --answer <letters>
+    """
+    bank = _load_bank(args.file)
+    if not bank:
+        raise RuntimeError(f'题库为空: {args.file}')
+
+    _, serial, d = get_device(args.vmindex)
+    img = screenshot(d)
+    blocks = detect.strip_watermarks(detect._ocr(img))
+    if not detect.is_quiz_page(img, blocks):
+        raise RuntimeError('Not on a quiz page; open a question first.')
+
+    ocr_blocks = detect._ocr(img)
+    cells = detect.locate_options(img, expected_count=args.count, blocks=ocr_blocks)
+    buttons = dev.locate_choice_buttons(d)
+    opts = detect.merge_options(cells, buttons) if buttons else cells
+
+    stem_blocks = detect.find_stem_blocks(ocr_blocks)
+    stem = ' '.join(b.get('text', '') for b in stem_blocks)
+    if not stem:
+        stem = ' '.join((o.get('text') or '') for o in opts)  # fallback: 题干常被截断
+
+    hit = _match_bank(bank, stem, opts)
+    if not hit:
+        print(json.dumps({'matched': False, 'reason': '题库中没有可比较的条目'},
+                         ensure_ascii=False, indent=2))
+        return
+    score, ssim, osim, e = hit
+    res = {'file': str(args.file), 'entries': len(bank),
+           'matched': score >= args.min_score,
+           'bank_index': e['index'], 'kind': e.get('kind'),
+           'score': round(score, 3), 'stem_sim': round(ssim, 3),
+           'options_sim': round(osim, 3),
+           'bank_answer_text': e.get('answer_text'),
+           'bank_letters': e.get('answer_letters'),
+           'page_options': [{'letter': o['letter'], 'text': (o.get('text') or '')[:60]}
+                            for o in opts]}
+
+    if (e.get('kind') or '').strip() == '判断' or re.fullmatch(r'(正确|错误)', (e.get('answer_text') or '').strip()):
+        want = (e.get('answer_text') or '').strip()
+        page_has_judge = any((o.get('text') or '').strip() in ('正确', '错误') for o in opts) or \
+                         any('正确' in (o.get('text') or '') or '错误' in (o.get('text') or '') for o in opts)
+        if page_has_judge:
+            res['judge'] = want
+            res['action'] = {'kind': 'judge', 'value': 'correct' if want == '正确' else 'wrong'}
+        else:
+            res['judge'] = want
+    else:
+        texts = [t.strip() for t in re.split(r'\s*/\s*', e.get('answer_text') or '') if t.strip()]
+        mapped, missed = [], []
+        for t in texts:
+            nt = _norm_text(t)
+            cand = [(_text_sim(nt, _norm_text(o.get('text') or '')), o) for o in opts if o.get('text')]
+            cand.sort(key=lambda x: -x[0])
+            if cand and cand[0][0] >= 0.6:
+                mapped.append({'letter': cand[0][1]['letter'],
+                               'text': (cand[0][1].get('text') or '')[:60],
+                               'sim': round(cand[0][0], 3)})
+            else:
+                missed.append(t)
+        res['mapped'] = mapped
+        res['missed'] = missed
+        res['answer_letters'] = [m['letter'] for m in mapped]
+
+    res['hint'] = ('按 answer_letters 作答（当前页字母，不是 bank_letters）'
+                   if res.get('answer_letters') else
+                   ('判断题见 judge/action' if res.get('judge') else
+                    '未能映射到当前页选项，检查 page_options 与 bank_answer_text'))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def cmd_guess(args):
     """蒙题：随机选，但不要形成规律。
 
@@ -2163,6 +2335,14 @@ def main():
     gs.add_argument('--next', action='store_true', help='答完立刻翻页')
     gs.add_argument('--delay', type=float, default=1.2)
     gs.set_defaults(func=cmd_guess)
+
+    bk = sub.add_parser('bank',
+                        help='按内容从题库匹配当前题，输出当前页的答案字母')
+    bk.add_argument('--file', required=True,
+                    help='题库 .txt 或 .jsonl（record 保存的格式）')
+    bk.add_argument('--min-score', type=float, default=0.55)
+    bk.add_argument('--count', type=int, default=6)
+    bk.set_defaults(func=cmd_bank)
 
     fig = sub.add_parser('figure',
                          help='题干内嵌图片：检测 / 点开大图 / 返回题干')
