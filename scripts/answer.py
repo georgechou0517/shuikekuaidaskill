@@ -2230,6 +2230,71 @@ def cmd_batch(args):
         print('batch done (not submitted; submit=false)', file=sys.stderr)
 
 
+def cmd_goto_missing(args):
+    """交卷 → 确认 → 漏答提示 → 确定 → App 自动跳到第一道未答题（不交卷）。
+
+    人卫**非考试**答题界面的行为（用户 2026-12-15 告知）：
+      点「交卷」→ 弹「是否交卷」→ 点确定 → 弹「还有 N 题未答」→ 点确定
+      → 自动跳到第一道未答题（程序没有真的交卷）。
+
+    与 goto 的区别：goto 逐题翻页（100→1 要 99 步，约 2 分钟），本命令弹两次窗直达。
+
+    ⚠️ 前提：**已知存在未答题**（card 的 blank / inferred_blank 非空）。
+       如果其实没有漏答，确认这一步会**真的交卷**。所以不要无条件调用。
+    """
+    _, _, d = get_device(args.vmindex)
+    shot = screenshot(d)
+    blocks = detect.strip_watermarks(detect._ocr(shot))
+    if not detect.is_quiz_page(shot, blocks):
+        raise RuntimeError('Not on a quiz page; open a question first.')
+    before = dev.read_progress(d)
+
+    steps = []
+    hit = dev.click_button(d, ('交卷', '提交试卷'))
+    steps.append({'step': 'click_submit', 'hit': hit})
+    if hit['via'] == 'none':
+        raise RuntimeError('交卷按钮没找到（题目页底部应有「交卷」）')
+
+    jumped = False
+    for _ in range(3):
+        time.sleep(args.delay)
+        shot = screenshot(d)
+        bl = detect.strip_watermarks(detect._ocr(shot))
+        txt = ' '.join(b['text'] for b in bl)
+        if any(k in txt for k in ('交卷成功', '已交卷', '考试结束', '成绩')):
+            steps.append({'step': 'submitted_unexpected', 'text': txt[:110]})
+            break
+        if any(k in txt for k in ('未答', '未做', '漏答', '还有')):
+            # 漏答提示：这一步的「确定」= 跳到第一道未答题，不会真交卷
+            btn = dev.click_button(d, ('确定', '确认', '继续', '仍要交卷'))
+            steps.append({'step': 'confirm_missing_dialog', 'text': txt[:90], 'btn': btn})
+            jumped = btn['via'] != 'none'
+            break
+        if any(k in txt for k in ('确定交卷', '是否交卷', '确认交卷', '交卷吗', '提交试卷', '确认提交')):
+            btn = dev.click_button(d, ('确定', '确认', '是'))
+            steps.append({'step': 'confirm_submit_dialog', 'text': txt[:90], 'btn': btn})
+            continue
+        steps.append({'step': 'unknown_screen', 'text': txt[:90]})
+        break
+
+    time.sleep(args.delay)
+    shot = screenshot(d)
+    bl = detect.strip_watermarks(detect._ocr(shot))
+    after = dev.read_progress(d)
+    res = {'before': before, 'after': after, 'jumped': jumped,
+           'is_quiz_page': detect.is_quiz_page(shot, bl), 'steps': steps}
+    if after and after != before:
+        res['index'] = after[0]
+        res['hint'] = f'已定位到未答题 Q{after[0]}，inspect 看题目后作答'
+    elif jumped:
+        res['hint'] = '点了确定但题号没变：可能已跳到未答题但进度未刷新，或查看器/弹窗还在'
+    else:
+        res['hint'] = '未检测到漏答提示弹窗；若确实有漏答，手动看屏幕截图（--shot）'
+    if args.shot:
+        shot.save(args.shot)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def cmd_submit(args):
     """Click 交卷 and confirm the dialog. Only call when the user opted in."""
     _, _, d = get_device(args.vmindex)
@@ -2384,6 +2449,12 @@ def main():
     sc.add_argument('--limit', type=int, default=200,
                     help='max questions to walk before giving up')
     sc.set_defaults(func=cmd_scan)
+
+    gm = sub.add_parser('goto-missing',
+                        help='非考试界面：交卷→确认→漏答提示→确定，App 自动跳到第一道未答题')
+    gm.add_argument('--delay', type=float, default=1.5)
+    gm.add_argument('--shot', default=None, help='保存最后屏幕截图')
+    gm.set_defaults(func=cmd_goto_missing)
 
     su = sub.add_parser('submit', help='click 交卷 and confirm (opt-in only)')
     su.add_argument('--delay', type=float, default=1.0)

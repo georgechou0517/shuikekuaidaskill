@@ -81,6 +81,19 @@
 
 人卫.md 的 12-14 记录一并提交（平台记忆，内容合理）。
 
+### 交卷入口跳到第一道未答题 goto-missing（属 26.12.4）
+
+用户告知（2026-12-15）：人卫**非考试**答题界面，点「交卷」→ 确认是否交卷 →
+弹「还有 N 题未答」→ 再点确定 → **自动跳到第一道未答题**（不交卷）。
+
+新增 `answer.py goto-missing`：
+- 依次点 交卷 → 读弹窗文本 → 含「未答/未做/漏答/还有」才点确定（跳转）
+- 含「交卷成功/已交卷/成绩/考试结束」立刻停并报 `submitted_unexpected`
+- 输出 before/after/jumped/index/steps
+- ⚠️ 没有漏答时会**真的交卷** → SKILL 写明只在 card 的 blank/inferred_blank 非空
+  或 scan 报 found_unanswered 后调用
+- 未实测（用户已关 MuMu，本次仅按描述实现 + 文档）
+
 ### 题库作答 bank（二次刷分按内容匹配，属 26.12.4）
 
 新增 `answer.py bank --file <题库.txt|.jsonl>`：第二次作答题序/选项序都会变，
