@@ -335,6 +335,38 @@ def locate_options(img: Image.Image, expected_count: int = 6, blocks: list = Non
     return out
 
 
+def merge_options(ocr_cells: list, buttons: list) -> list:
+    """用控件树补全 OCR 漏掉的选项行。
+
+    OCR 偶尔读不出短选项（单字「1」、生僻词「粪瘘」），于是只有 4 行、字母编到 D：
+    第 5 个选项（E）在调用方眼里根本不存在 —— 但控件树明明 5 个可点行。
+    实测 2026-12-14 第 51、72 题。
+
+    规则：树不完整（比 OCR 少）时以 OCR 为准；否则以树的字母/坐标为准，
+    文字从 OCR 同字母取，OCR 也没有的标 `tree_only`（文字为空）。
+    """
+    if not buttons or len(buttons) < len(ocr_cells):
+        return ocr_cells
+    # 按 y 匹配，不能按字母：OCR 漏掉中间一行（如 C）后，剩下 4 行的字母
+    # 会被重编成 A-D（D 变 C、E 变 D），按字母配对会整体错位。
+    out = []
+    for b in buttons:
+        near = None
+        for c in ocr_cells:
+            dy = abs(c['y'] - b['y'])
+            if dy <= 30 and (near is None or dy < near[0]):
+                near = (dy, c)
+        if near:
+            c = near[1]
+            out.append({**c, 'letter': b['letter'], 'x': b['x'], 'y': b['y'],
+                        'source': 'tree+ocr'})
+        else:
+            out.append({'letter': b['letter'], 'x': b['x'], 'y': b['y'],
+                        'circle_x': None, 'text': '', 'raw_text': '',
+                        'confidence': 0.0, 'source': 'tree_only'})
+    return out
+
+
 def locate_judge(img: Image.Image, flip: bool = False, blocks: list = None) -> dict:
     """Locate correct/wrong buttons: text 正确/错误 -> green/red color -> position."""
     if blocks is None:

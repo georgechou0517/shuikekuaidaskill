@@ -48,13 +48,15 @@ def _log(msg: str) -> None:
 def snapshot(d) -> dict:
     """One capture + one OCR -> everything the caller needs to decide."""
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    blocks = detect.strip_watermarks(detect._ocr(img))
+    ocr_cells = detect.locate_options(img, expected_count=6, blocks=blocks)
     return {
         'progress': read_progress(d),
         'capture': dev.LAST_CAPTURE_MODE,
         'type': detect.detect_type(img, blocks),
         'screen_text': [b['text'] for b in blocks],
-        'options': detect.locate_options(img, expected_count=6, blocks=blocks),
+        # 树补全 OCR 漏掉的选项行（短选项读不出时 E 会整行消失）
+        'options': detect.merge_options(ocr_cells, dev.locate_choice_buttons(d)),
         'is_quiz_page': detect.is_quiz_page(img, blocks),
         'ts': time.time(),
     }
@@ -91,7 +93,7 @@ def parse_ctl(line: str):
 def apply(d, answer: str) -> dict:
     """Tap the answer, advance one question."""
     img = screenshot(d)
-    blocks = detect._ocr(img)
+    blocks = detect.strip_watermarks(detect._ocr(img))
     if not detect.is_quiz_page(img, blocks):
         return {'error': 'not on a quiz page (paused, waiting for a question screen)'}
     qtype = detect.detect_type(img, blocks)['type']
