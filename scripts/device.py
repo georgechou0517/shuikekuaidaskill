@@ -473,6 +473,38 @@ def _surface_box(a):
 NAV_WORDS = ('上一题', '下一题', '交卷', '返回', '提交', '确认', '取消', '保存', '退出')
 
 
+# --- 控件树快照（一次画面只 dump 一次） --------------------------------
+# 人卫实测（2026-12-16）：同一 u2 连接内，第 1 次 dump_hierarchy 完整、第 2 次残缺。
+# 而 `now` 的流程是 read_progress → locate_choice_buttons：前者把第 1 次用掉，
+# 后者拿到残缺树 → 选项行找不到 → 回退 OCR → 按文字中心点（人卫点不中）。
+# 解法：同一画面内所有读取共用一份 tree；发生点击/翻页后显式失效。
+_TREE = {'xml': None, 'serial': None}
+
+
+def inspect_tree(d: u2.Device, refresh: bool = False) -> str:
+    """Return the control-tree XML, reusing one dump per screen."""
+    serial = getattr(d, 'serial', None)
+    if not refresh and _TREE['xml'] is not None and _TREE['serial'] == serial:
+        return _TREE['xml']
+    xml = d.dump_hierarchy()
+    _TREE['xml'] = xml
+    _TREE['serial'] = serial
+    return xml
+
+
+def invalidate_tree():
+    """Call after any action that changes the screen (tap / swipe / key)."""
+    _TREE['xml'] = None
+
+
+def warm_tree(d: u2.Device):
+    """连接后立刻拿一次完整 dump，供紧接着的 read_progress / 选项定位复用。"""
+    try:
+        return inspect_tree(d, refresh=True)
+    except Exception:
+        return None
+
+
 def locate_choice_buttons(d: u2.Device) -> list:
     """Tappable answer targets ordered A/B/C/D/E, read from the control tree.
 
@@ -490,7 +522,7 @@ def locate_choice_buttons(d: u2.Device) -> list:
     """
     import xml.etree.ElementTree as ET
     try:
-        root = ET.fromstring(d.dump_hierarchy())
+        root = ET.fromstring(inspect_tree(d))
     except (ET.ParseError, TypeError):
         return []
     try:
@@ -715,7 +747,7 @@ def click_button(d: u2.Device, keywords) -> dict:
     """
     import xml.etree.ElementTree as ET
     try:
-        root = ET.fromstring(d.dump_hierarchy())
+        root = ET.fromstring(inspect_tree(d))
     except (ET.ParseError, TypeError):
         return {'via': 'none'}
     for n in root.iter('node'):
@@ -727,11 +759,13 @@ def click_button(d: u2.Device, keywords) -> dict:
             el = d(resourceId=rid)
             if el.exists:
                 el.click()
+                invalidate_tree()
                 return {'via': 'tree', 'resource_id': rid, 'text': txt}
         m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', ''))
         if m:
             x1, y1, x2, y2 = map(int, m.groups())
             d.click((x1 + x2) // 2, (y1 + y2) // 2)
+            invalidate_tree()
             return {'via': 'tree-bounds', 'text': txt}
     return {'via': 'none'}
 
@@ -744,7 +778,7 @@ def read_progress(d: u2.Device):
     """
     try:
         import xml.etree.ElementTree as ET
-        root = ET.fromstring(d.dump_hierarchy())
+        root = ET.fromstring(inspect_tree(d))
     except (ET.ParseError, TypeError):
         return None
     for n in root.iter('node'):

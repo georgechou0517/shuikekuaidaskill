@@ -8,6 +8,26 @@
 
 ---
 
+## v26.12.5 — 2026 年 12 月（第 5 次更新）
+
+### 控件树时有时无：同一画面只 dump 一次
+
+用户报告（2026-12-16）：人卫控件树在**同一 u2 连接内第 1 次 dump 完整、第 2 次残缺**。
+`now` 先 `read_progress` 吃掉第 1 次 → `locate_choice_buttons` 拿到残缺树 → 选项行找不到
+→ 回退 OCR → 按文字中心点（人卫点不中）→ 该题空答。
+
+修复：
+- `device.py` 新增 `inspect_tree(d)`（同一画面共享一份 XML）、`invalidate_tree()`
+  （点击/滑动/按键后失效）、`warm_tree(d)`（连接后预热）
+- 所有 `d.dump_hierarchy()` 改走 `inspect_tree`（device 3 处 + answer 3 处）
+- `get_device()` 连接后立刻 `warm_tree()`，把第 1 次完整树缓存给本次命令的所有读取
+- `_click` / `_swipe` / `click_button` / keyevent 之后 `invalidate_tree()`
+- 实测（2026-12-16，MuMu 连着）：warm + read_progress + locate_choice_buttons 只触发 **1 次 dump**
+
+已知边界：invalidate 后再次 dump（第 2 次）仍可能残缺——这是 App 的行为；
+本次只保证「同一画面、同一命令内只 dump 一次」，若后续发现翻页后树缺失再考虑动作后重连。
+
+
 ## v26.12.4 — 2026 年 12 月（第 4 次更新，实战问题修复）
 
 依据一次真实使用的 7 条问题反馈逐条修复。

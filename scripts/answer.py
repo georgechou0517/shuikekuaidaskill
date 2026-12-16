@@ -29,10 +29,24 @@ import device as dev  # noqa: E402
 import detect  # noqa: E402
 
 
+def _click(d, x, y):
+    d.click(x, y)
+    dev.invalidate_tree()
+
+
+def _swipe(d, *a):
+    d.swipe(*a)
+    dev.invalidate_tree()
+
+
 def get_device(vmindex: int = 0):
     root = find_mumu_root()
     serial = discover_serial(root, vmindex)
     d = connect(serial)
+    # 人卫同样的坑：连接后第 1 次 dump_hierarchy 完整、第 2 次开始残缺。
+    # 先在这里把「第 1 次完整树」拿下来缓存，后面的 read_progress / 选项定位
+    # 共用这份快照，不再各自 dump（否则某个读操作会先吃掉第 1 次）。
+    dev.warm_tree(d)
     return root, serial, d
 
 
@@ -75,7 +89,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
             b = by_letter.get(L)
             if not b:
                 raise RuntimeError(f'Option {L} not found in tree (got {list(by_letter)})')
-            d.click(b['x'], b['y'])
+            _click(d, b['x'], b['y'])
             time.sleep(0.25)
             tapped.append({'letter': L, 'x': b['x'], 'y': b['y'], 'source': 'tree'})
         cells = []
@@ -98,7 +112,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
         if missed:
             for L in missed:
                 b = by_letter[L]
-                d.click(b['x'], b['y'])
+                _click(d, b['x'], b['y'])
                 time.sleep(0.3)
             shot = screenshot(d)
             still = [L for L in letters
@@ -115,7 +129,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
             raise RuntimeError(f'Option {L} not found (got {list(by_letter)})')
         # OCR fallback taps the circled letter left of the text.
         x, y = (c['circle_x'] or c['x']), c['y']
-        d.click(x, y)
+        _click(d, x, y)
         time.sleep(0.25)
         tapped.append({'letter': L, 'x': x, 'y': y, 'text': c['text']})
     # Custom-drawn options expose no `checked`, so verify by pixels and retry:
@@ -128,7 +142,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
             # Retry on the other coordinate: if the circle was wrong, the
             # text centre (full-width row) is the one that still works.
             b = by_letter[L]
-            d.click(b['x'], b['y'])
+            _click(d, b['x'], b['y'])
             time.sleep(0.3)
         check = screenshot(d)
         still = [L for L in letters if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
@@ -139,7 +153,7 @@ def tap_single_or_multi(d, img, letters, expected_count, blocks=None):
 def tap_judge(d, img, correct: bool, flip: bool, blocks=None):
     loc = detect.locate_judge(img, flip=flip, blocks=blocks)
     target = loc['correct'] if correct else loc['wrong']
-    d.click(target[0], target[1])
+    _click(d, target[0], target[1])
     return {'method': loc['method'], 'target': target, 'correct': correct}
 
 
@@ -259,7 +273,7 @@ def cmd_calibrate(args):
     tree = {}
     tree_err = None
     try:
-        troot = ET.fromstring(d.dump_hierarchy())
+        troot = ET.fromstring(dev.inspect_tree(d))
         for n in troot.iter('node'):
             t = (n.get('text', '') or '').strip()
             if not t or len(t) > 10:
@@ -403,7 +417,7 @@ def cmd_probe(args):
     if qtype == 'judge':
         loc = detect.locate_judge(img, flip=args.flip, blocks=blocks)
         x, y = loc['correct']
-        d.click(x, y)
+        _click(d, x, y)
         tapped = {'target': 'judge:正确', 'x': x, 'y': y}
     else:
         cells, source = _option_cells(d, img, blocks, args.count)
@@ -412,7 +426,7 @@ def cmd_probe(args):
         cell = next((c for c in cells if c['letter'] == letter), cells[0])
         x = cell.get('x', cell.get('circle_x'))
         y = cell['y']
-        d.click(x, y)
+        _click(d, x, y)
         tapped = {'letter': cell['letter'], 'x': x, 'y': y, 'source': source}
 
     time.sleep(args.delay)
@@ -839,7 +853,7 @@ def cmd_ui(args):
     import xml.etree.ElementTree as ET
     nodes, err = [], None
     try:
-        troot = ET.fromstring(d.dump_hierarchy())
+        troot = ET.fromstring(dev.inspect_tree(d))
         for n in troot.iter('node'):
             if n.get('clickable') != 'true':
                 continue
@@ -882,7 +896,7 @@ def cmd_tap(args):
     answer sheet). Deliberately dumb: the model picks the point from `ui`.
     """
     _, _, d = get_device(args.vmindex)
-    d.click(args.x, args.y)
+    _click(d, args.x, args.y)
     time.sleep(args.delay)
     img = screenshot(d)
     blocks = detect.strip_watermarks(detect._ocr(img))
@@ -1352,7 +1366,7 @@ def _figure_back(d):
         return hit
     try:
         import xml.etree.ElementTree as ET
-        root = ET.fromstring(d.dump_hierarchy())
+        root = ET.fromstring(dev.inspect_tree(d))
         for n in root.iter('node'):
             rid = (n.get('resource-id') or '').split('/')[-1]
             if rid in FIGURE_BACK_IDS and n.get('clickable') == 'true':
@@ -1360,11 +1374,11 @@ def _figure_back(d):
                 if m:
                     x0, y0, x1, y1 = map(int, m.groups())
                     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-                    d.click(cx, cy)
+                    _click(d, cx, cy)
                     return {'via': 'tree-id', 'resource_id': rid, 'x': cx, 'y': cy}
     except Exception:
         pass
-    d.click(48, 84)
+    _click(d, 48, 84)
     return {'via': 'corner', 'x': 48, 'y': 84}
 
 
@@ -1485,7 +1499,7 @@ def cmd_figure(args):
         if dev.read_progress(d) is None:      # already inside the viewer
             opened = True
             break
-        d.click(px, py)
+        _click(d, px, py)
         hits.append([px, py])
         for _ in range(5):
             time.sleep(0.5)
@@ -1582,7 +1596,7 @@ def cmd_card(args):
                 '  2) `answer.py tap --x .. --y ..`  点开并确认出现题号网格\n'
                 '  3) 重新执行本命令（已在答题卡时会直接解析）\n'
                 '或者用 --icon-x/--icon-y 指定坐标，或写 profile（推荐，可复用）。')
-        d.click(entry[0], entry[1])
+        _click(d, entry[0], entry[1])
         time.sleep(args.delay)
         img = screenshot(d)
         text = ' '.join(b['text'] for b in detect._ocr(img))
@@ -1599,14 +1613,14 @@ def cmd_card(args):
     # 23 cells, 6 swipes left 75 — must be enough to reach the top, not a guess).
     if not args.dump_colors:
         for _ in range(10):
-            d.swipe(960, 280, 960, 940, 0.2)
+            _swipe(d, 960, 280, 960, 940, 0.2)
             time.sleep(0.22)
         img = screenshot(d)
         probe = _number_cells(_find_card_cells(img), detect._ocr(img), 1)
         if probe and probe[0].get('index', 1) > 1:
             # still not at the top: nudge further and take a second look
             for _ in range(6):
-                d.swipe(960, 280, 960, 940, 0.2)
+                _swipe(d, 960, 280, 960, 940, 0.2)
                 time.sleep(0.22)
             img = screenshot(d)
 
@@ -1647,7 +1661,7 @@ def cmd_card(args):
     while args.scroll and sweeps < args.max_sweeps:
         before = len(collected)
         start = max(collected) + 1
-        d.swipe(960, 800, 960, 260, 0.25)
+        _swipe(d, 960, 800, 960, 260, 0.25)
         time.sleep(args.delay)
         img = screenshot(d)
         got = _find_card_cells(img)
@@ -1700,7 +1714,7 @@ def cmd_card(args):
         if target:
             cell = next((c for c in cells if c['index'] == target), None)
             if cell:
-                d.click(cell['center'][0], cell['center'][1])
+                _click(d, cell['center'][0], cell['center'][1])
                 time.sleep(args.delay)
                 out['jumped_to'] = target
                 out['progress_after'] = dev.read_progress(d)
@@ -2123,10 +2137,11 @@ def advance(d, direction='next', delay=0.8, allow=('button', 'swipe', 'key')):
                 continue
         elif method == 'swipe':
             x1, y1, x2, y2 = NAV_SWIPE[direction]
-            d.swipe(x1, y1, x2, y2, 0.15)
+            _swipe(d, x1, y1, x2, y2, 0.15)
             tried.append({'method': 'swipe'})
         else:
             d.shell(f'input keyevent {NAV_KEY[direction]}')
+            dev.invalidate_tree()
             tried.append({'method': 'keyevent'})
         time.sleep(min(delay, 0.4))
         if before is not None:
@@ -2216,9 +2231,9 @@ def cmd_batch(args):
                 blocks = detect._ocr(img)
                 btn = detect.find_button(blocks, ('下一题',))
                 if btn:
-                    d.click(int(btn['center_x']), int(btn['center_y']))
+                    _click(d, int(btn['center_x']), int(btn['center_y']))
                 elif args.next_x is not None:
-                    d.click(args.next_x, args.next_y)
+                    _click(d, args.next_x, args.next_y)
                 else:
                     raise RuntimeError('Next button not found; pass --next-x/--next-y')
             time.sleep(args.delay)
