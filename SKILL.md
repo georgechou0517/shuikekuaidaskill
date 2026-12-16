@@ -1392,7 +1392,11 @@ python scripts/answer.py calibrate --tol 5  # 更严格
 
 ## 选项定位原理
 
-**优先级：控件树 ≈ 首选，OCR = 兜底。**
+**优先级：控件树是主通道；OCR 只做文字提取 / 题目识别，不作点击坐标来源。**
+
+> 前置：**dump 必须 `compressed=False`**（`device.inspect_tree` 已固定）。u2 默认 `compressed=True`
+> 会过滤「无 text / 无 id 的 clickable 容器」——正是 A 型题的选项行 FrameLayout，
+> 压缩树里它们全部消失，看起来像"树里没有选项"，从而错误退到 OCR。
 
 ### 一级：控件树（`device.locate_choice_buttons`）
 
@@ -1403,16 +1407,24 @@ python scripts/answer.py calibrate --tol 5  # 更严格
 
 > **务必两种都试**。早期只按第 1 种筛选，把 A 型题的整行 `FrameLayout` 全漏了，误判成"控件树读不到、只能 OCR"——于是白白回到 OCR 坐标，还失去了精确性。这是实测踩过的坑。
 
-> **为什么控件树优先**：B 型题的选项文字在屏幕上半部、按钮在下半部，按文字坐标点击会落在空白处；A 型题虽能靠整行热区"碰巧"点中，但坐标依赖文字位置推算，不如控件 `bounds` 精确。
+> **为什么控件树优先**：A 型题每个选项就是一行可点的 `FrameLayout`（`bounds` 精确到像素），
+> B 型题真正可点的是底部一排 `RadioButton`、选项文字在别处——两者都只有树里的 `bounds` 能点准。
+> OCR 给的永远是**文字坐标**（不在可点目标上），拿它去点是 OCR 模拟点击的老路。
 > 校验方式也不同：radio 有 `checked` 可直接读；`FrameLayout` 没有，必须用像素判据（见下）。
 
-### 二级：OCR（`detect.locate_options`）
+### 二级：OCR（`detect.locate_options`）——**仅兜底**
 
-控件树拿不到时（文字与按钮都是自绘）才用：OCR 文本块 → 按 Y 聚成视觉行 → 行内按 X 间隙切分单元格 → 行优先编号 A/B/C…，点击文字左侧圆圈（`circle_x`）。兼容单列、2×2、2×3 等网格。
+正常情况下（`compressed=False`）所有题型都应命中控件树；只有树确实为空（非标准布局 / 极端页面）
+才回退：OCR 文本块 → 按 Y 聚成视觉行 → 行内按 X 间隙切分单元格 → 行优先编号 A/B/C…。
+此时点击也不应点文字中心，用 `circle_x`（推导值，`<45` 或 `>260` 判 None）；
+回退路径必须校验点击后是否选中。**不要把 OCR 当常规点击通道。**
 
 ### 文字与坐标的分离
 
-选项**文字**仍从 OCR 取（app 自绘，控件树里为空），与控件树按钮**按序号一一对应**。所以 `inspect` 输出的 `options_source` 会标明 `tree` 或 `ocr`。
+**坐标来自控件树（bounds 中心），文字来自 OCR**（选项文字由 app 自绘，节点里为空）。
+两者**按 y 坐标（±30px）匹配**（`detect.merge_options`），**不是按字母序号一一对应**——
+OCR 漏掉中间一行后剩余行会被重编号（D 变 C），按序号回填会把文字标错位。
+`inspect` 的 `source` 会标明 `tree` / `ocr`。
 
 ### 题干/标题剔除
 

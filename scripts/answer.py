@@ -377,14 +377,16 @@ def _stem_text(blocks):
 
 
 def _option_cells(d, img, blocks, count=6):
-    """Option cells with text, same precedence as the tap path."""
+    """Option cells with text, same precedence as the tap path.
+
+    控件树优先；文字从 OCR 取，并**按 y 坐标匹配**（detect.merge_options）。
+    不能按字母 index 取：OCR 漏掉中间一行后剩余行会被重编号（D 变 C），
+    按 index 回填会把 D 的文字标到 C 上。
+    """
     buttons = dev.locate_choice_buttons(d)
     ocr_cells = detect.locate_options(img, expected_count=count, blocks=blocks)
     if buttons:
-        for b in buttons:
-            i = ord(b['letter']) - 65
-            b['text'] = ocr_cells[i]['text'] if i < len(ocr_cells) else ''
-        return buttons, 'tree'
+        return detect.merge_options(ocr_cells, buttons), 'tree'
     return ocr_cells, 'ocr'
 
 
