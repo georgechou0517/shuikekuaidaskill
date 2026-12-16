@@ -486,7 +486,11 @@ def inspect_tree(d: u2.Device, refresh: bool = False) -> str:
     serial = getattr(d, 'serial', None)
     if not refresh and _TREE['xml'] is not None and _TREE['serial'] == serial:
         return _TREE['xml']
-    xml = d.dump_hierarchy()
+    # compressed=True（u2 默认）会把「无 text / 无 id 的 clickable 容器」整段过滤掉。
+    # 实测内科 A1：压缩树里 5 个选项 FrameLayout 全没了（只剩 交卷/下一题），
+    # compressed=False 才出现 [26,287][1894,357] … [26,603][1894,673]。
+    # 人卫的选项行同样无 text，所以必须关掉压缩。
+    xml = d.dump_hierarchy(compressed=False)
     _TREE['xml'] = xml
     _TREE['serial'] = serial
     return xml

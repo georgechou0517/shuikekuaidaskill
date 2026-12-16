@@ -24,6 +24,14 @@
 - `_click` / `_swipe` / `click_button` / keyevent 之后 `invalidate_tree()`
 - 实测（2026-12-16，MuMu 连着）：warm + read_progress + locate_choice_buttons 只触发 **1 次 dump**
 
+补充（同日实测内科 A1，找到更根本的原因）：
+- u2 的 `dump_hierarchy()` 默认 `compressed=True`，会把**无 text / 无 id 的 clickable 容器**
+  整段过滤掉——恰好就是选项行的 `FrameLayout`。所以不是「第 2 次残缺」，而是压缩树里
+  选项行本来就不存在（`locate_choice_buttons` 返回 0 → OCR → 点文字中心 → 点不中）。
+- `compressed=False` 时出现 5 个选项行 `[26,287][1894,357]` … `[26,603][1894,673]`，
+  点行中心 (960, y) 即选中。`inspect_tree` 已固定 `compressed=False`。
+- 实测刷 3 题（23级内科学二）：Q1 D / Q2 A / Q3 D，tap source 全部 `tree`，选中校验通过。
+
 已知边界：invalidate 后再次 dump（第 2 次）仍可能残缺——这是 App 的行为；
 本次只保证「同一画面、同一命令内只 dump 一次」，若后续发现翻页后树缺失再考虑动作后重连。
 
