@@ -62,6 +62,12 @@ def snapshot(d) -> dict:
     }
 
 
+def _click(d, x, y):
+    d.click(x, y)
+    # 常驻进程一直复用同一个连接：不失效的话，翻页后读到的还是上一题的树
+    dev.invalidate_tree()
+
+
 def resolve(answer: str, qtype: str) -> dict:
     """Turn a raw answer string into letters (choice) or a judge verdict."""
     a = answer.strip()
@@ -105,7 +111,7 @@ def apply(d, answer: str) -> dict:
     if act['kind'] == 'judge':
         loc = detect.locate_judge(img, flip=False, blocks=blocks)
         x, y = loc['correct'] if act['correct'] else loc['wrong']
-        d.click(x, y)
+        _click(d, x, y)
         tapped.append({'judge': '正确' if act['correct'] else '错误', 'x': x, 'y': y})
         time.sleep(0.3)
     else:
@@ -129,7 +135,7 @@ def apply(d, answer: str) -> dict:
                 if not b:
                     return {'error': f'option {L} not found in tree',
                             'had': list(by_letter)}
-                d.click(b['x'], b['y'])
+                _click(d, b['x'], b['y'])
                 time.sleep(0.25)
                 tapped.append({'letter': L, 'x': b['x'], 'y': b['y'],
                                'source': 'tree'})
@@ -144,7 +150,7 @@ def apply(d, answer: str) -> dict:
                           if not dev.row_is_selected(shot, by_letter[L]['y'], by_letter[L]['x'])]
             for L in missed:
                 b = by_letter[L]
-                d.click(b['x'], b['y'])
+                _click(d, b['x'], b['y'])
                 time.sleep(0.3)
             if missed:
                 shot = screenshot(d)
@@ -158,7 +164,7 @@ def apply(d, answer: str) -> dict:
                 c = by_letter.get(L)
                 if not c:
                     return {'error': f'option {L} not found', 'had': list(by_letter)}
-                d.click(c['circle_x'] or c['x'], c['y'])
+                _click(d, c['circle_x'] or c['x'], c['y'])
                 time.sleep(0.25)
                 tapped.append({'letter': L, 'x': c['circle_x'] or c['x'], 'y': c['y'],
                                'text': c['text'], 'source': 'ocr'})
@@ -169,7 +175,7 @@ def apply(d, answer: str) -> dict:
                       if not dev.row_is_selected(check, by_letter[L]['y'], by_letter[L]['x'])]
             if missed:
                 for L in missed:
-                    d.click(by_letter[L]['x'], by_letter[L]['y'])
+                    _click(d, by_letter[L]['x'], by_letter[L]['y'])
                     time.sleep(0.3)
                 check = screenshot(d)
                 still = [L for L in act['letters']

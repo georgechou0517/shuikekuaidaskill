@@ -31,6 +31,8 @@
 - `compressed=False` 时出现 5 个选项行 `[26,287][1894,357]` … `[26,603][1894,673]`，
   点行中心 (960, y) 即选中。`inspect_tree` 已固定 `compressed=False`。
 - 实测刷 3 题（23级内科学二）：Q1 D / Q2 A / Q3 D，tap source 全部 `tree`，选中校验通过。
+- 审查补漏：`live.py` 常驻进程的 5 处 `d.click` 未调用 `invalidate_tree()` → 翻页后一直读旧树；
+  已统一走 `_click`（点击即失效）。翻页实测（Q5）仍返回 5 个选项。
 
 已知边界：invalidate 后再次 dump（第 2 次）仍可能残缺——这是 App 的行为；
 本次只保证「同一画面、同一命令内只 dump 一次」，若后续发现翻页后树缺失再考虑动作后重连。
