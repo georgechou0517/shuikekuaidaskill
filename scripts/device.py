@@ -600,6 +600,36 @@ def locate_choice_buttons(d: u2.Device) -> list:
         for i, c in enumerate(rows):
             c['letter'] = chr(ord('A') + i)
         return rows
+
+    # --- Layout 3: full-width NON-clickable rows inside the option list ---------
+    # Same visual option rows as Layout 2, but the app marks them
+    # `clickable=false` (seen on the 妇产科 paper, 2026-12-16). They are still
+    # real touch targets. Only reached when Layout 1 and 2 find nothing, so the
+    # previously working papers are unaffected.
+    for n in root.iter('node'):
+        if not (n.get('resource-id') or '').endswith('do_subject_lv'):
+            continue
+        cand = []
+        for k in list(n):
+            if not (k.get('class', '') or '').endswith('FrameLayout'):
+                continue  # the stem container is a LinearLayout, not a row
+            b = bounds_of(k)
+            if not b:
+                continue
+            x0, y0, x1, y1 = b
+            w, h = x1 - x0, y1 - y0
+            if w < dev_w * 0.5:
+                continue
+            if not (40 <= h <= 160):
+                continue
+            if y0 < dev_h * 0.18 or y0 > dev_h * 0.88:
+                continue
+            cand.append(as_cell(k, x0, y0, x1, y1))
+        if 2 <= len(cand) <= 8:
+            cand.sort(key=lambda c: c['y'])
+            for i, c in enumerate(cand):
+                c['letter'] = chr(ord('A') + i)
+            return cand
     return []
 
 
