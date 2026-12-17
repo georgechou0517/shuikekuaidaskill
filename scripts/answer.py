@@ -2252,9 +2252,14 @@ SERIES_STATE = Path.home() / '.shuikekuaida_series.json'
 
 def _series_load():
     try:
-        return json.loads(SERIES_STATE.read_text(encoding='utf-8'))
+        st = json.loads(SERIES_STATE.read_text(encoding='utf-8'))
     except Exception:
-        return {'names': [], 'done': [], 'current': None}
+        return {'names': [], 'done': 0, 'current': None}
+    if isinstance(st.get('done'), list):          # 旧格式兼容（按名字 → 序号）
+        st['done'] = len(st['done'])
+    st.setdefault('done', 0)
+    st.setdefault('current', None)
+    return st
 
 
 def _series_save(st):
@@ -2322,19 +2327,12 @@ def _series_home(d):
 
 
 def _series_in_quiz(d):
-    """在答题页：有题号进度（1/100 之类）。
-    不能用 is_quiz_page：交卷后的「作业分析」页也会被判 True（实测 2026-12-17）。"""
+    """在答题页：有题号进度（1/100 之类）。不能用 is_quiz_page（作业分析页误判 True）。"""
     return dev.read_progress(d) is not None
 
 
 def _series_enter(d, name):
-    """从学习页进入目标卷的答题页（人卫 2026-12-17 实测）：
-
-    - 学习页「最近学习」的卡片只露「作业」封面，卷名在下方 → 需**上滑**一屏才看到
-      （三列排布：首屏 y≈772 一行，再滑 y≈917；实测卷名「23级内科学二平时作业」在 (788,917)）
-    - 没做过：点卷名直接进答题页（progress 出现）
-    - 做过：点卷名进「作业分析」（分数 + 对比表），底部「进入答题」(960,1036) → 答题页
-    """
+    """从学习页进入目标卷的答题页（人卫 2026-12-17 实测）。"""
     clicked = None
     for _ in range(6):
         if _series_in_quiz(d):
@@ -2348,13 +2346,12 @@ def _series_enter(d, name):
             clicked = p
             break
         if not _on_study_page(bl):
-            # 成绩页 / 分析页 / 其他 → 先回学习页
             ok, _bl = _series_home(d)
             if ok:
                 continue
             return {'entered': False, 'why': '不在学习页且回不去',
                     'screen': [b['text'][:16] for b in bl[:12]]}
-        d.swipe(960, 820, 960, 300, 0.3)   # 卷名在卡片下方，上滑露出
+        d.swipe(960, 820, 960, 300, 0.3)
         time.sleep(1.0)
     if not clicked:
         return {'entered': False, 'why': '学习页滚动 6 次也没找到卷名',
@@ -2378,7 +2375,7 @@ def _series_enter(d, name):
 
 
 def _series_submit(d):
-    """自动交卷（本功能专用：确认弹窗全部点确定）。用 progress 判是否已离开答题页。"""
+    """自动交卷（确认弹窗全部点确定）；用 progress 判是否已离开答题页。"""
     hit = dev.click_button(d, ('交卷', '提交试卷'))
     if hit['via'] == 'none':
         return {'ok': False, 'why': '找不到交卷按钮'}
@@ -2397,11 +2394,14 @@ def _series_submit(d):
 
 
 def cmd_series(args):
-    """多套卷子连刷：--set 设队列 → --next 进下一套 → 答完 --finish（自动交卷并进下一套）。"""
+    """多套卷子连刷（按队列序号推进；同名卷也能依次做）。
+
+    --set "A,B" 设队列；--next 进 [done] 索引那套；--finish 交卷并 done+1、自动进下一套。
+    """
     st = _series_load()
     if args.set:
         names = [x.strip() for x in re.split(r'[,，\n;]', args.set) if x.strip()]
-        st = {'names': names, 'done': [], 'current': None}
+        st = {'names': names, 'done': 0, 'current': None}
         _series_save(st)
         print(json.dumps({'ok': True, 'queue': names}, ensure_ascii=False))
         return
@@ -2409,10 +2409,13 @@ def cmd_series(args):
         print(json.dumps({'ok': False, 'why': '队列为空；先 series --set "卷A,卷B"'},
                          ensure_ascii=False))
         return
-    remain = [n for n in st['names'] if n not in st.get('done', [])]
+    names = st['names']
+    done = st.get('done', 0)
+    remain = names[done:]
     if args.status:
-        print(json.dumps({'queue': st['names'], 'done': st.get('done', []),
-                          'current': st.get('current'), 'remaining': remain},
+        print(json.dumps({'queue': names, 'done': names[:done], 'remaining': remain,
+                          'current': names[st['current']] if st.get('current') is not None
+                          else None, 'done_count': done},
                          ensure_ascii=False))
         return
 
@@ -2420,7 +2423,7 @@ def cmd_series(args):
 
     if args.finish:
         cur = st.get('current')
-        if not cur:
+        if cur is None:
             print(json.dumps({'ok': False, 'why': '当前没有进行中的卷（先 --next）'},
                              ensure_ascii=False))
             return
@@ -2428,31 +2431,31 @@ def cmd_series(args):
         if not r['ok']:
             st['last_error'] = r
             _series_save(st)
-            print(json.dumps({'ok': False, 'submit': r, 'current': cur},
+            print(json.dumps({'ok': False, 'submit': r, 'current': names[cur]},
                              ensure_ascii=False))
             return
-        st['done'].append(cur)
+        st['done'] = cur + 1
         st['current'] = None
         _series_save(st)
-        remain = [n for n in st['names'] if n not in st['done']]
+        remain = names[st['done']:]
         if not remain:
-            print(json.dumps({'ok': True, 'submitted': cur, 'all_done': True,
-                              'done': st['done']}, ensure_ascii=False))
+            print(json.dumps({'ok': True, 'submitted': names[cur] if cur < len(names) else cur,
+                              'all_done': True, 'done': names[:st['done']]},
+                             ensure_ascii=False))
             return
 
-    img = screenshot(d)
-    bl = detect.strip_watermarks(detect._ocr(img))
     if _series_in_quiz(d):
         cur = st.get('current')
-        if cur and cur in remain:
-            print(json.dumps({'ok': True, 'phase': 'answering', 'current': cur,
-                              'remaining': remain,
+        if cur is not None and 0 <= cur < len(names) and cur >= done:
+            print(json.dumps({'ok': True, 'phase': 'answering', 'current': names[cur],
+                              'index': cur, 'remaining': remain,
                               'hint': '已在当前卷答题页；答完用 series --finish 交卷并进下一套'},
                              ensure_ascii=False))
             return
         print(json.dumps({'ok': True, 'phase': 'answering_unknown',
-                          'why': '在答题页但这卷不在队列 remaining 里',
-                          'current': cur, 'remaining': remain}, ensure_ascii=False))
+                          'why': '在答题页但 current 不在未完成队列',
+                          'current': names[cur] if cur is not None else None,
+                          'remaining': remain}, ensure_ascii=False))
         return
 
     ok, bl = _series_home(d)
@@ -2461,16 +2464,20 @@ def cmd_series(args):
                           'screen': [b['text'][:16] for b in bl[:10]]},
                          ensure_ascii=False))
         return
-    target = remain[0]
+    target_idx = st['done']
+    if target_idx >= len(names):
+        print(json.dumps({'ok': True, 'all_done': True, 'done': names}, ensure_ascii=False))
+        return
+    target = names[target_idx]
     r = _series_enter(d, target)
     if not r.get('entered'):
-        print(json.dumps({'ok': False, 'target': target, 'enter': r},
+        print(json.dumps({'ok': False, 'target': target, 'index': target_idx, 'enter': r},
                          ensure_ascii=False))
         return
-    st['current'] = target
+    st['current'] = target_idx
     _series_save(st)
     print(json.dumps({'ok': True, 'phase': 'answering', 'current': target,
-                      'remaining': remain,
+                      'index': target_idx, 'remaining': remain,
                       'hint': '已进入答题页；答完用 series --finish 交卷并自动进下一套'},
                      ensure_ascii=False))
 
