@@ -2247,6 +2247,234 @@ def cmd_batch(args):
         print('batch done (not submitted; submit=false)', file=sys.stderr)
 
 
+SERIES_STATE = Path.home() / '.shuikekuaida_series.json'
+
+
+def _series_load():
+    try:
+        return json.loads(SERIES_STATE.read_text(encoding='utf-8'))
+    except Exception:
+        return {'names': [], 'done': [], 'current': None}
+
+
+def _series_save(st):
+    SERIES_STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding='utf-8')
+
+
+def _flat(t):
+    return re.sub(r'\s+', '', t or '')
+
+
+def _series_find_text(d, blocks, needle):
+    """当前屏找文本（tree 文本优先、OCR 兜底）→ 可点坐标。"""
+    n = _flat(needle)
+    if not n:
+        return None
+    try:
+        root = ET.fromstring(dev.inspect_tree(d))
+        for node in root.iter('node'):
+            t = _flat((node.get('text') or '') + (node.get('content-desc') or ''))
+            if n in t:
+                m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', node.get('bounds', '') or '')
+                if m:
+                    x0, y0, x1, y1 = map(int, m.groups())
+                    return {'x': (x0 + x1) // 2, 'y': (y0 + y1) // 2, 'via': 'tree'}
+    except Exception:
+        pass
+    for b in blocks:
+        if n in _flat(b['text']):
+            return {'x': int(b['center_x']), 'y': int(b['center_y']), 'via': 'ocr'}
+    return None
+
+
+def _on_study_page(blocks):
+    txt = ' '.join(b['text'] for b in blocks)
+    return ('学习中心' in txt or '最近学习' in txt) and ('作业' in txt or '全部' in txt)
+
+
+def _series_home(d):
+    """回到「学习」页（底栏中间 layoutStudy / 否则 back）。"""
+    bl = []
+    for _ in range(6):
+        img = screenshot(d)
+        bl = detect.strip_watermarks(detect._ocr(img))
+        if _on_study_page(bl):
+            return True, bl
+        acted = False
+        try:
+            root = ET.fromstring(dev.inspect_tree(d, refresh=True))
+            for n in root.iter('node'):
+                rid = n.get('resource-id') or ''
+                if rid.endswith('layoutStudy') or rid.endswith('layoutHome'):
+                    m = re.match(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', n.get('bounds', '') or '')
+                    if m:
+                        x0, y0, x1, y1 = map(int, m.groups())
+                        _click(d, (x0 + x1) // 2, (y0 + y1) // 2)
+                        acted = True
+                        break
+        except Exception:
+            pass
+        if not acted:
+            d.shell('input keyevent 4')
+            dev.invalidate_tree()
+        time.sleep(0.9)
+    return False, bl
+
+
+def _series_in_quiz(d):
+    """在答题页：有题号进度（1/100 之类）。
+    不能用 is_quiz_page：交卷后的「作业分析」页也会被判 True（实测 2026-12-17）。"""
+    return dev.read_progress(d) is not None
+
+
+def _series_enter(d, name):
+    """从学习页进入目标卷的答题页（人卫 2026-12-17 实测）：
+
+    - 学习页「最近学习」的卡片只露「作业」封面，卷名在下方 → 需**上滑**一屏才看到
+      （三列排布：首屏 y≈772 一行，再滑 y≈917；实测卷名「23级内科学二平时作业」在 (788,917)）
+    - 没做过：点卷名直接进答题页（progress 出现）
+    - 做过：点卷名进「作业分析」（分数 + 对比表），底部「进入答题」(960,1036) → 答题页
+    """
+    clicked = None
+    for _ in range(6):
+        if _series_in_quiz(d):
+            return {'entered': True, 'via': 'already'}
+        img = screenshot(d)
+        bl = detect.strip_watermarks(detect._ocr(img))
+        p = _series_find_text(d, bl, name)
+        if p:
+            _click(d, p['x'], p['y'])
+            time.sleep(1.6)
+            clicked = p
+            break
+        if not _on_study_page(bl):
+            # 成绩页 / 分析页 / 其他 → 先回学习页
+            ok, _bl = _series_home(d)
+            if ok:
+                continue
+            return {'entered': False, 'why': '不在学习页且回不去',
+                    'screen': [b['text'][:16] for b in bl[:12]]}
+        d.swipe(960, 820, 960, 300, 0.3)   # 卷名在卡片下方，上滑露出
+        time.sleep(1.0)
+    if not clicked:
+        return {'entered': False, 'why': '学习页滚动 6 次也没找到卷名',
+                'screen': [b['text'][:16] for b in bl[:12]]}
+
+    if _series_in_quiz(d):
+        return {'entered': True, 'via': 'name'}
+
+    img = screenshot(d)
+    bl = detect.strip_watermarks(detect._ocr(img))
+    for kw in ('进入答题', '继续答题', '开始答题', '开始做题', '去答题'):
+        q = _series_find_text(d, bl, kw)
+        if not q:
+            continue
+        _click(d, q['x'], q['y'])
+        time.sleep(1.6)
+        if _series_in_quiz(d):
+            return {'entered': True, 'via': kw}
+    return {'entered': False, 'why': '点了卷名但未到答题页（已做过会进作业分析）',
+            'screen': [b['text'][:16] for b in bl[:12]]}
+
+
+def _series_submit(d):
+    """自动交卷（本功能专用：确认弹窗全部点确定）。用 progress 判是否已离开答题页。"""
+    hit = dev.click_button(d, ('交卷', '提交试卷'))
+    if hit['via'] == 'none':
+        return {'ok': False, 'why': '找不到交卷按钮'}
+    time.sleep(1.6)
+    for _ in range(2):
+        if not _series_in_quiz(d):
+            break
+        btn = dev.click_button(d, ('确定', '确认', '是', '好的'))
+        if btn['via'] == 'none':
+            break
+        time.sleep(1.6)
+    ok = not _series_in_quiz(d)
+    img = screenshot(d)
+    bl = detect.strip_watermarks(detect._ocr(img))
+    return {'ok': ok, 'screen': [b['text'][:16] for b in bl[:8]]}
+
+
+def cmd_series(args):
+    """多套卷子连刷：--set 设队列 → --next 进下一套 → 答完 --finish（自动交卷并进下一套）。"""
+    st = _series_load()
+    if args.set:
+        names = [x.strip() for x in re.split(r'[,，\n;]', args.set) if x.strip()]
+        st = {'names': names, 'done': [], 'current': None}
+        _series_save(st)
+        print(json.dumps({'ok': True, 'queue': names}, ensure_ascii=False))
+        return
+    if not st.get('names'):
+        print(json.dumps({'ok': False, 'why': '队列为空；先 series --set "卷A,卷B"'},
+                         ensure_ascii=False))
+        return
+    remain = [n for n in st['names'] if n not in st.get('done', [])]
+    if args.status:
+        print(json.dumps({'queue': st['names'], 'done': st.get('done', []),
+                          'current': st.get('current'), 'remaining': remain},
+                         ensure_ascii=False))
+        return
+
+    _, _, d = get_device(args.vmindex)
+
+    if args.finish:
+        cur = st.get('current')
+        if not cur:
+            print(json.dumps({'ok': False, 'why': '当前没有进行中的卷（先 --next）'},
+                             ensure_ascii=False))
+            return
+        r = _series_submit(d)
+        if not r['ok']:
+            st['last_error'] = r
+            _series_save(st)
+            print(json.dumps({'ok': False, 'submit': r, 'current': cur},
+                             ensure_ascii=False))
+            return
+        st['done'].append(cur)
+        st['current'] = None
+        _series_save(st)
+        remain = [n for n in st['names'] if n not in st['done']]
+        if not remain:
+            print(json.dumps({'ok': True, 'submitted': cur, 'all_done': True,
+                              'done': st['done']}, ensure_ascii=False))
+            return
+
+    img = screenshot(d)
+    bl = detect.strip_watermarks(detect._ocr(img))
+    if _series_in_quiz(d):
+        cur = st.get('current')
+        if cur and cur in remain:
+            print(json.dumps({'ok': True, 'phase': 'answering', 'current': cur,
+                              'remaining': remain,
+                              'hint': '已在当前卷答题页；答完用 series --finish 交卷并进下一套'},
+                             ensure_ascii=False))
+            return
+        print(json.dumps({'ok': True, 'phase': 'answering_unknown',
+                          'why': '在答题页但这卷不在队列 remaining 里',
+                          'current': cur, 'remaining': remain}, ensure_ascii=False))
+        return
+
+    ok, bl = _series_home(d)
+    if not ok:
+        print(json.dumps({'ok': False, 'why': '回不到学习页',
+                          'screen': [b['text'][:16] for b in bl[:10]]},
+                         ensure_ascii=False))
+        return
+    target = remain[0]
+    r = _series_enter(d, target)
+    if not r.get('entered'):
+        print(json.dumps({'ok': False, 'target': target, 'enter': r},
+                         ensure_ascii=False))
+        return
+    st['current'] = target
+    _series_save(st)
+    print(json.dumps({'ok': True, 'phase': 'answering', 'current': target,
+                      'remaining': remain,
+                      'hint': '已进入答题页；答完用 series --finish 交卷并自动进下一套'},
+                     ensure_ascii=False))
+
+
 def cmd_goto_missing(args):
     """交卷 → 确认 → 漏答提示 → 确定 → App 自动跳到第一道未答题（不交卷）。
 
@@ -2466,6 +2694,14 @@ def main():
     sc.add_argument('--limit', type=int, default=200,
                     help='max questions to walk before giving up')
     sc.set_defaults(func=cmd_scan)
+
+    sr = sub.add_parser('series',
+                        help='多套卷子连刷：--set 队列、--next 进入下一套、--finish 交卷并进下一套')
+    sr.add_argument('--set', default=None, help='待刷卷名列表，逗号分隔（重置队列）')
+    sr.add_argument('--finish', action='store_true',
+                    help='交卷当前卷 → 标记完成 → 自动进入下一套')
+    sr.add_argument('--status', action='store_true', help='只看队列状态')
+    sr.set_defaults(func=cmd_series)
 
     gm = sub.add_parser('goto-missing',
                         help='非考试界面：交卷→确认→漏答提示→确定，App 自动跳到第一道未答题')

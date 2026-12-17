@@ -721,6 +721,22 @@ pdf：每题截图页 + 答案栏（`答案 D：游戏`），有图题多一页�
 > ⚠️ txt 解析要按「字母段 + 空白 + 正文」拆：`答案：A  A3，A11同等表达` 里的 `A3` 不是第二个答案字母
 > （第 15 条曾解析成 `['A','A']`，已修正为字母与正文按空白隔开）。
 
+### 3.7 多套卷子连刷 `series`
+
+```bash
+python scripts/answer.py series --set "卷名A,卷名B"   # 设队列（人卫：底部「学习」页的卷名）
+python scripts/answer.py series                       # = --next：进下一套答题页
+#   逐题作答（bank / now ...）
+python scripts/answer.py series --finish              # 自动交卷 → 标记完成 → 自动进下一套
+python scripts/answer.py series --status              # 队列/已完成/当前
+```
+
+人卫要点（2026-12-17 实测）：
+- 卷名在「学习」页卡片**下方**，要上滑一屏才看到（`_series_enter` 会自动滚屏找）
+- 没做过的卷直接进答题页；**做过的卷**先进「作业分析」→ 点底部「进入答题」(960,1036)
+- 交卷后首次显示成绩页，返回一次到学习页
+- 判"在答题页"用 `read_progress` 非空（`is_quiz_page` 对作业分析页误判 True）
+
 ### 4. 批量作答（可选）
 
 答案写入文本文件，一行一题（空行/`#` 开头跳过；空行不翻页）：
