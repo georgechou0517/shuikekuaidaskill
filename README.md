@@ -276,7 +276,7 @@ D:\Program Files\Netease\MuMu Player 12
 | GitHub | <https://github.com/georgechou0517/shuikekuaidaskill> |
 
 - **已是最新 → 它一个字都不会说**，不会因为你每次用都念一遍"已是最新版本"。
-- **有新版 → 只问一句**「检测到 v26.12.6（当前 v26.12.5），要更新吗？」
+- **有新版 → 只问一句**「检测到 v26.12.7（当前 v26.12.6），要更新吗？」
 - **查不到（断网/被墙）→ 同样不说话**，不打断答题。
 - 它**不会自己改文件**。你同意后，它只告诉你该怎么更新（SkillHub 重新安装 / `git pull` / 下载新包替换）。
 
@@ -370,4 +370,4 @@ grep -rnE '[A-Za-z]:[\\/]|192\.168\.|10\.[0-9]+\.' --include='*.md' --include='*
 
 ---
 
-作者：GeorgeChou · 版本 v26.12.5
+作者：GeorgeChou · 版本 v26.12.6

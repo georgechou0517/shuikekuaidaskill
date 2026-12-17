@@ -2,7 +2,7 @@
 name: shuikekuaida-skill
 display_name: 水课快答skill
 description: 【水课快答 skill】在 MuMu 模拟器（Windows）上自动识别并作答选择题与判断题，不绑定任何具体 app。首次使用先自检环境（含 MuMu 版本是否 ≥ V4.0.0.3179 官方 CLI 要求、Python 依赖），并询问四项：答题模式（**快速模式：不查库不联网纯模型思考** / 知识库模式 / 纯联网模式）+ 知识库选择 + 是否自动提交（默认关闭）。未装 MuMu 时引导用户去官网 mumu.163.com 自行安装、创建安卓实例并开启 ADB「本地+远程」；选了 IMA 但本机没有时自动安装 ima-mcp 连接器与 skill、引导用户在连接器面板完成网页授权（无需 API key），并校验 IMA 中确有本学科知识库，缺失则警告并询问是否转联网。知识库支持 IMA MCP（推荐）、本地文件夹/文件；知识库内容通常是知识点表述（非题干原文），需语义映射到选项，未覆盖考点或不足以定论时才自动联网。基于 mumu-cli + uiautomator2 + OCR，支持单选(A1-A4/B1-B2)、多选(X型)、判断题(勾叉图标/A正确B错误/正确错误文字)，选项定位兼容单列与网格布局，非答题页会拒绝作答；题目多时可用常驻模式（`scripts/live.py`）只加载一次 OCR、连接保持，通过文件收发作答指令，避免每题重付约20秒启动开销。当用户要求「水课快答」「检查答题环境」「用知识库答题」「在模拟器上答题/自动答题/做课后题/刷题库」并使用 MuMu 时使用。默认只作答不交卷。**禁止模型另写 .py/.ps1/.bat 等脚本绕过本 skill 自带入口（preflight 会检测并拦截）；禁止"先扫描全部题目再统一作答"，必须逐题作答。** 选项定位控件树优先（**dump 必须 compressed=False**，否则无 text 的选项 FrameLayout 会被过滤）、OCR 回退时必须截图校验点击是否生效；按 App/平台分别沉淀经验到 platforms 目录（一平台一文件，如 人卫.md），平台认不准必须问用户不得猜测。**
-version: v26.12.5
+version: v26.12.6
 author: GeorgeChou
 license: MIT
 license_file: LICENSE
@@ -134,8 +134,8 @@ python scripts/preflight.py --no-update  # 跳过版本检查
 输出里的 `update` 字段来自 `preflight.check_update()`——**只读版本号，不下载整包**：
 
 ```json
-{"update": {"local": "v26.12.5", "latest": "v26.12.6",
-            "sources": {"gitee": "26.12.6", "github": "26.12.5", "skillhub": "26.12.3"},
+{"update": {"local": "v26.12.6", "latest": "v26.12.7",
+            "sources": {"gitee": "26.12.7", "github": "26.12.6", "skillhub": "26.12.4"},
             "unreachable": {}, "has_update": true}}
 ```
 
@@ -151,7 +151,7 @@ python scripts/preflight.py --no-update  # 跳过版本检查
 
 - `has_update: false` → **一个字都不要提。** 不说"已是最新"、不说"检查过了"、不报告版本号。直接进入答题流程。
 - `has_update: true` → 一句话告知并询问，例如：
-  > 「检测到新版本 v26.12.6（当前 v26.12.5），要现在更新吗？更新源：SkillHub / Gitee / GitHub。」
+  > 「检测到新版本 v26.12.7（当前 v26.12.6），要现在更新吗？更新源：SkillHub / Gitee / GitHub。」
 - `latest: null` 或 `unreachable` 非空 → 视为**检查不了**，同样**不要提**。离线是常态，不能因此打断答题。
 - **不得自行更新。** 不覆盖、不删除、不改写任何 skill 文件。用户同意后只告知更新方式：
   - SkillHub 用户 → 在该页重新安装/更新；
